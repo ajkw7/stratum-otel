@@ -1,0 +1,163 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update a GitHub Release with attached artifacts"
+        required: false
+        default: true
+        type: boolean
+      push_image:
+        description: "Build and push container image to GHCR"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    name: Build Binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-amd64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: darwin-arm64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-amd64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build release binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags="-s -w" -o "dist/collector${{ matrix.ext }}" ./cmd/collector
+          go build -trimpath -ldflags="-s -w" -o "dist/loadgen${{ matrix.ext }}" ./cmd/loadgen
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid tag: $TAG" >&2
+            exit 1
+          fi
+          mkdir -p dist/pkg
+          cp "dist/collector${EXT}" "dist/loadgen${EXT}" README.md docker-compose.yml dist/pkg/
+          tar -C dist/pkg -czf "dist/stratum-otel-${TAG}-${TARGET}.tar.gz" .
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          if ($env:TAG -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "invalid tag: $($env:TAG)"
+          }
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "dist/collector$($env:EXT)", "dist/loadgen$($env:EXT)", README.md, docker-compose.yml dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/stratum-otel-$($env:TAG)-$($env:TARGET).zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stratum-otel-${{ matrix.target }}
+          path: dist/stratum-otel-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  docker:
+    name: Push GHCR Image
+    if: ${{ inputs.push_image }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate tag and compute image tags
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid tag: $TAG" >&2
+            exit 1
+          fi
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner}/stratum-otel"
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "tags=${image}:${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${image}:${TAG},${image}:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    name: GitHub Release
+    needs: binaries
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*
