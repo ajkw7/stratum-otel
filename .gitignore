@@ -1,4 +1,24 @@
+# Go build & test outputs
 /bin/
 *.exe
+*.test
+*.out
+coverage.out
+
+# Runtime data & logs
 /data/
+*.log
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
 .DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment
+.env
+.env.local
