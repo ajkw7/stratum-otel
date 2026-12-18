@@ -1,0 +1,72 @@
+package sampler
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stratum-otel/collector/internal/config"
+	"github.com/stratum-otel/collector/internal/model"
+)
+
+func TestTailSamplerPolicies(t *testing.T) {
+	var mu sync.Mutex
+	var kept [][]model.Span
+
+	cfg := config.SamplerConfig{
+		DecisionWait:       40 * time.Millisecond,
+		DecisionTick:       15 * time.Millisecond,
+		MaxBufferedTraces:  1000,
+		ErrorPolicy:        true,
+		LatencyThresholdMs: 500,
+		ProbabilisticRate:  0.0,
+		AttributeRules: []config.AttributeRule{
+			{Name: "vip", Service: "checkout", Key: "user.tier", Value: "vip"},
+		},
+	}
+
+	eng := NewEngine(cfg, func(spans []model.Span) {
+		mu.Lock()
+		kept = append(kept, spans)
+		mu.Unlock()
+	})
+	eng.Start()
+	defer eng.Close()
+
+	// Trace 1: root OK + child ERROR -> whole trace must be kept with policy "error".
+	eng.Ingest([]model.Span{
+		{TraceID: "t-err", SpanID: "s1", ServiceName: "api", StartTimeUnixNano: 0, EndTimeUnixNano: 50e6, StatusCode: "OK"},
+		{TraceID: "t-err", SpanID: "s2", ServiceName: "db", StartTimeUnixNano: 10e6, EndTimeUnixNano: 40e6, StatusCode: "ERROR"},
+	})
+	// Trace 2: slow trace -> kept with policy "latency".
+	eng.Ingest([]model.Span{
+		{TraceID: "t-slow", SpanID: "s3", ServiceName: "api", StartTimeUnixNano: 0, EndTimeUnixNano: 650e6, StatusCode: "OK"},
+	})
+	// Trace 3: VIP attribute match -> kept with policy "attr:vip".
+	eng.Ingest([]model.Span{
+		{TraceID: "t-vip", SpanID: "s4", ServiceName: "checkout", StartTimeUnixNano: 0, EndTimeUnixNano: 20e6, StatusCode: "OK", SpanAttrs: map[string]string{"user.tier": "vip"}},
+	})
+	// Trace 4: fast OK non-matching trace -> dropped.
+	eng.Ingest([]model.Span{
+		{TraceID: "t-drop", SpanID: "s5", ServiceName: "api", StartTimeUnixNano: 0, EndTimeUnixNano: 20e6, StatusCode: "OK"},
+	})
+
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(kept) != 3 {
+		t.Fatalf("expected 3 kept traces, got %d", len(kept))
+	}
+	policies := map[string]string{}
+	for _, tr := range kept {
+		policies[tr[0].TraceID] = tr[0].SamplingPolicy
+	}
+	if policies["t-err"] != "error" || policies["t-slow"] != "latency" || policies["t-vip"] != "attr:vip" {
+		t.Fatalf("unexpected policies: %+v", policies)
+	}
+	stats := eng.Stats()
+	if stats.TracesDropped != 1 || stats.TracesKept != 3 || stats.TracesEvaluated != 4 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}

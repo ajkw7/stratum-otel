@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Stratum OTel — Distributed Observability Collector</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">S</div>
+        <div>
+          <div class="brand-name">Stratum <span class="brand-tag">OTel</span></div>
+          <div class="brand-sub">Distributed Collector &bull; Arrow / Parquet</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="traces" type="button">Traces</button>
+        <button class="nav-tab" data-tab="metrics" type="button">Metrics</button>
+        <button class="nav-tab" data-tab="services" type="button">Services</button>
+        <button class="nav-tab" data-tab="cluster" type="button">Cluster &amp; Storage</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="status-pill" id="clusterStatusPill">
+          <span class="dot"></span>
+          <span id="clusterStatusText">Connecting…</span>
+        </div>
+        <select id="timeRange" class="select-sm" title="Time range">
+          <option value="15m">Last 15m</option>
+          <option value="1h" selected>Last 1h</option>
+          <option value="6h">Last 6h</option>
+          <option value="24h">Last 24h</option>
+          <option value="all">All Time</option>
+        </select>
+        <button id="btnAutoRefresh" class="btn btn-ghost btn-sm" type="button">Auto: Off</button>
+        <button id="btnDemo" class="btn btn-accent btn-sm" type="button">Generate Demo</button>
+        <button id="btnFlush" class="btn btn-ghost btn-sm" type="button">Flush Parquet</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <main class="main-content">
+      <!-- TRACES TAB -->
+      <section id="tab-traces" class="tab-panel active">
+        <div class="card filter-card">
+          <form id="traceFilterForm" class="filter-grid">
+            <label>Service
+              <input type="text" id="filterService" placeholder="api-gateway, order-svc…">
+            </label>
+            <label>Span / Op
+              <input type="text" id="filterSpanName" placeholder="CreateOrder">
+            </label>
+            <label>Status
+              <select id="filterStatus">
+                <option value="">Any</option>
+                <option value="ERROR">ERROR</option>
+                <option value="OK">OK</option>
+              </select>
+            </label>
+            <label>Min Duration (ms)
+              <input type="number" id="filterMinDur" min="0" step="10" placeholder="0">
+            </label>
+            <label>Attribute (k=v)
+              <input type="text" id="filterAttr" placeholder="http.method=POST">
+            </label>
+            <label>Trace ID
+              <input type="text" id="filterTraceID" placeholder="exact hex id">
+            </label>
+            <div class="filter-actions">
+              <button class="btn btn-primary" type="submit">Search</button>
+              <button class="btn btn-ghost" type="button" id="btnResetTraceFilters">Reset</button>
+              <a class="btn btn-ghost" href="/api/v1/export/traces.arrow" download="traces.arrow">Arrow IPC</a>
+            </div>
+          </form>
+        </div>
+
+        <div class="kpi-row" id="traceKpis">
+          <div class="kpi-card"><div class="kpi-label">Traces Returned</div><div class="kpi-val" id="kpiTraceCount">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Error Traces</div><div class="kpi-val kpi-err" id="kpiTraceErrors">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Max Duration</div><div class="kpi-val" id="kpiTraceMaxDur">0 ms</div></div>
+          <div class="kpi-card"><div class="kpi-label">Nodes Queried</div><div class="kpi-val" id="kpiTraceNodes">1</div></div>
+        </div>
+
+        <div class="split-panel">
+          <div class="card table-card">
+            <div class="card-header">
+              <h3>Sampled Traces</h3>
+              <span class="muted" id="traceListMeta">0 traces</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Root / Operation</th>
+                    <th>Services</th>
+                    <th>Spans</th>
+                    <th>Policy</th>
+                    <th>Duration</th>
+                    <th>Started</th>
+                  </tr>
+                </thead>
+                <tbody id="tracesTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card waterfall-card" id="waterfallPanel">
+            <div class="card-header">
+              <div>
+                <h3 id="wfTitle">Select a trace to inspect</h3>
+                <div class="muted mono" id="wfSubtitle">Click any row on the left to view the span waterfall and attributes.</div>
+              </div>
+              <div id="wfBadges" class="badge-row"></div>
+            </div>
+            <div id="waterfallBody" class="waterfall-body">
+              <div class="empty-state">No trace selected.</div>
+            </div>
+            <div id="spanInspector" class="span-inspector hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- METRICS TAB -->
+      <section id="tab-metrics" class="tab-panel">
+        <div class="card filter-card">
+          <form id="metricFilterForm" class="filter-grid">
+            <label>Metric Name
+              <select id="metricNameSelect"></select>
+            </label>
+            <label>Service
+              <input type="text" id="metricService" placeholder="all services">
+            </label>
+            <label>Aggregation
+              <select id="metricAgg">
+                <option value="avg">avg</option>
+                <option value="sum">sum</option>
+                <option value="min">min</option>
+                <option value="max">max</option>
+                <option value="p95">p95</option>
+                <option value="count">count</option>
+              </select>
+            </label>
+            <label>Step (sec)
+              <select id="metricStep">
+                <option value="10">10s</option>
+                <option value="15" selected>15s</option>
+                <option value="30">30s</option>
+                <option value="60">60s</option>
+              </select>
+            </label>
+            <label>Group By
+              <input type="text" id="metricGroupBy" value="service_name" placeholder="service_name">
+            </label>
+            <div class="filter-actions">
+              <button class="btn btn-primary" type="submit">Run Query</button>
+              <a class="btn btn-ghost" href="/api/v1/export/metrics.arrow" download="metrics.arrow">Arrow IPC</a>
+            </div>
+          </form>
+        </div>
+
+        <div class="kpi-row">
+          <div class="kpi-card"><div class="kpi-label">Series Count</div><div class="kpi-val" id="kpiMetricSeries">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Latest Avg</div><div class="kpi-val" id="kpiMetricLatest">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Peak Value</div><div class="kpi-val" id="kpiMetricMax">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Unit</div><div class="kpi-val" id="kpiMetricUnit">—</div></div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-header">
+            <h3 id="metricChartTitle">Metric Time Series</h3>
+            <div id="metricLegend" class="legend"></div>
+          </div>
+          <div id="metricChartContainer" class="chart-container">
+            <div class="empty-state">Select a metric and run a query.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SERVICES TAB -->
+      <section id="tab-services" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Service Dependency Graph</h3>
+            <span class="muted" id="serviceGraphMeta">Derived from parent-child span links</span>
+          </div>
+          <div id="serviceGraph" class="service-graph">
+            <div class="empty-state">No service edges observed yet.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Service RED Metrics</h3>
+            <span class="muted">Requests, Errors &amp; Latency Percentiles</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Service</th>
+                  <th>Requests</th>
+                  <th>Errors</th>
+                  <th>Error Rate</th>
+                  <th>Avg (ms)</th>
+                  <th>P50 (ms)</th>
+                  <th>P95 (ms)</th>
+                  <th>P99 (ms)</th>
+                </tr>
+              </thead>
+              <tbody id="servicesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLUSTER & STORAGE TAB -->
+      <section id="tab-cluster" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Tail-Based Sampling Funnel</h3>
+              <span class="muted" id="samplerBufferedMeta">0 buffered</span>
+            </div>
+            <div id="samplerFunnel" class="funnel-wrap"></div>
+            <h4 class="subhead">Policy Hits</h4>
+            <div id="policyHits" class="policy-bars"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Live Sampling Policy Editor</h3>
+              <span class="muted">Hot-reloads immediately</span>
+            </div>
+            <form id="policyForm" class="policy-form">
+              <label class="checkbox-row">
+                <input type="checkbox" id="polError">
+                <span>Keep all ERROR traces (Status=ERROR or HTTP &ge; 500)</span>
+              </label>
+              <div class="form-row-2">
+                <label>Latency Threshold (ms)
+                  <input type="number" id="polLatencyMs" min="0" step="50">
+                </label>
+                <label>Probabilistic Rate (0–1)
+                  <input type="number" id="polProbRate" min="0" max="1" step="0.05">
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label>Decision Wait (sec)
+                  <input type="number" id="polWaitSec" min="0.5" max="60" step="0.5">
+                </label>
+                <label>Rate Limit (traces/sec, 0=off)
+                  <input type="number" id="polRateLimit" min="0" step="1">
+                </label>
+              </div>
+              <button class="btn btn-primary" type="submit">Apply Policies</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Consistent Hash Ring &amp; Cluster Peers</h3>
+            <span class="muted" id="clusterCountersMeta">Local: 0 &bull; Forwarded: 0</span>
+          </div>
+          <div id="clusterNodesGrid" class="nodes-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Columnar Parquet Storage Segments</h3>
+            <span class="muted" id="storageStatsMeta">0 segments</span>
+          </div>
+          <div class="kpi-row">
+            <div class="kpi-card"><div class="kpi-label">Trace Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreTraces">0 / 0</div></div>
+            <div class="kpi-card"><div class="kpi-label">Metric Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreMetrics">0 / 0</div></div>
+            <div class="kpi-card"><div class="kpi-label">Parquet Disk Usage</div><div class="kpi-val" id="kpiStoreBytes">0 KB</div></div>
+            <div class="kpi-card"><div class="kpi-label">Compression</div><div class="kpi-val" id="kpiStoreComp">snappy</div></div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th>Segment Path</th>
+                  <th>Rows</th>
+                  <th>Size</th>
+                  <th>Services</th>
+                  <th>Download</th>
+                </tr>
+              </thead>
+              <tbody id="segmentsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

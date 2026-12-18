@@ -1,0 +1,47 @@
+services:
+  collector-1:
+    build: .
+    command:
+      - --node-id=collector-1
+      - --self-url=http://collector-1:8080
+      - --peers=collector-2=http://collector-2:8080,collector-3=http://collector-3:8080
+      - --data-dir=/data
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8080:8080"
+    volumes:
+      - collector1_data:/data
+
+  collector-2:
+    build: .
+    command:
+      - --node-id=collector-2
+      - --self-url=http://collector-2:8080
+      - --peers=collector-1=http://collector-1:8080,collector-3=http://collector-3:8080
+      - --data-dir=/data
+    ports:
+      - "14317:4317"
+      - "14318:4318"
+      - "8081:8080"
+    volumes:
+      - collector2_data:/data
+
+  collector-3:
+    build: .
+    command:
+      - --node-id=collector-3
+      - --self-url=http://collector-3:8080
+      - --peers=collector-1=http://collector-1:8080,collector-2=http://collector-2:8080
+      - --data-dir=/data
+    ports:
+      - "24317:4317"
+      - "24318:4318"
+      - "8082:8080"
+    volumes:
+      - collector3_data:/data
+
+volumes:
+  collector1_data:
+  collector2_data:
+  collector3_data:
