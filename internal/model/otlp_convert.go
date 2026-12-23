@@ -1,11 +1,14 @@
 package model
 
 import (
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"time"
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
@@ -43,6 +46,15 @@ func ConvertOTLPTraces(req *collectortracepb.ExportTraceServiceRequest, nodeID s
 						})
 					}
 				}
+				var links []SpanLink
+				for _, link := range sp.GetLinks() {
+					links = append(links, SpanLink{
+						TraceID:    hex.EncodeToString(link.GetTraceId()),
+						SpanID:     hex.EncodeToString(link.GetSpanId()),
+						TraceState: link.GetTraceState(),
+						Attributes: convertAttributes(link.GetAttributes()),
+					})
+				}
 				out = append(out, Span{
 					TraceID:           hex.EncodeToString(sp.GetTraceId()),
 					SpanID:            hex.EncodeToString(sp.GetSpanId()),
@@ -58,6 +70,7 @@ func ConvertOTLPTraces(req *collectortracepb.ExportTraceServiceRequest, nodeID s
 					ResourceAttrs:     cloneMap(resAttrs),
 					SpanAttrs:         convertAttributes(sp.GetAttributes()),
 					Events:            events,
+					Links:             links,
 					NodeID:            nodeID,
 				})
 			}
@@ -154,6 +167,34 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 							NodeID:            nodeID,
 						})
 					}
+				case *metricspb.Metric_ExponentialHistogram:
+					for _, dp := range data.ExponentialHistogram.GetDataPoints() {
+						avg := 0.0
+						if dp.GetCount() > 0 {
+							avg = dp.GetSum() / float64(dp.GetCount())
+						}
+						out = append(out, MetricPoint{
+							TimestampUnixNano: int64(dp.GetTimeUnixNano()),
+							ServiceName:       serviceName,
+							Name:              name,
+							Description:       desc,
+							Unit:              unit,
+							Type:              "EXPONENTIAL_HISTOGRAM",
+							Value:             avg,
+							Count:             dp.GetCount(),
+							Sum:               dp.GetSum(),
+							ExpHistogram: &ExpHistogram{
+								Scale:         dp.GetScale(),
+								ZeroCount:     dp.GetZeroCount(),
+								ZeroThreshold: dp.GetZeroThreshold(),
+								Positive:      ExpBuckets{dp.GetPositive().GetOffset(), dp.GetPositive().GetBucketCounts()},
+								Negative:      ExpBuckets{dp.GetNegative().GetOffset(), dp.GetNegative().GetBucketCounts()},
+							},
+							ResourceAttrs: cloneMap(resAttrs),
+							Attributes:    convertAttributes(dp.GetAttributes()),
+							NodeID:        nodeID,
+						})
+					}
 				case *metricspb.Metric_Summary:
 					for _, dp := range data.Summary.GetDataPoints() {
 						cnt := dp.GetCount()
@@ -178,6 +219,39 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 						})
 					}
 				}
+			}
+		}
+	}
+	return out
+}
+
+// ConvertOTLPLogs converts an OTLP ExportLogsServiceRequest received at now into canonical
+// LogRecords.
+func ConvertOTLPLogs(req *collectorlogspb.ExportLogsServiceRequest, nodeID string, now time.Time) []LogRecord {
+	var out []LogRecord
+	for _, rl := range req.GetResourceLogs() {
+		resAttrs := convertAttributes(rl.GetResource().GetAttributes())
+		serviceName := resAttrs["service.name"]
+		if serviceName == "" {
+			serviceName = "unknown"
+		}
+		for _, sl := range rl.GetScopeLogs() {
+			for _, rec := range sl.GetLogRecords() {
+				observed := int64(rec.GetObservedTimeUnixNano())
+				out = append(out, LogRecord{
+					TimestampUnixNano: cmp.Or(int64(rec.GetTimeUnixNano()), observed, now.UnixNano()),
+					ObservedUnixNano:  observed,
+					ServiceName:       serviceName,
+					SeverityNumber:    int32(rec.GetSeverityNumber()),
+					SeverityText:      rec.GetSeverityText(),
+					Body:              anyValueString(rec.GetBody()),
+					EventName:         rec.GetEventName(),
+					TraceID:           hex.EncodeToString(rec.GetTraceId()),
+					SpanID:            hex.EncodeToString(rec.GetSpanId()),
+					ResourceAttrs:     cloneMap(resAttrs),
+					Attributes:        convertAttributes(rec.GetAttributes()),
+					NodeID:            nodeID,
+				})
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,8 +24,12 @@ import (
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/stratum-otel/collector/internal/auth"
 )
 
 func main() {
@@ -32,7 +38,21 @@ func main() {
 	httpURL := flag.String("otlp-http", "http://127.0.0.1:4318", "OTLP HTTP base URL")
 	rate := flag.Int("rate", 5, "traces per second")
 	duration := flag.Duration("duration", 10*time.Second, "how long to generate traffic")
+	tlsCA := flag.String("tls-ca", "", "connect with TLS, trusting this CA file (or \"system\")")
 	flag.Parse()
+	token := strings.TrimSpace(os.Getenv("STRATUM_AUTH_TOKEN"))
+
+	var tlsCfg *tls.Config
+	if *tlsCA != "" {
+		caFile := *tlsCA
+		if caFile == "system" {
+			caFile = ""
+		}
+		var err error
+		if tlsCfg, err = auth.ClientTLS(caFile); err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	if *rate <= 0 {
 		*rate = 1
@@ -47,12 +67,19 @@ func main() {
 		traceClient   collectortracepb.TraceServiceClient
 		metricsClient collectormetricspb.MetricsServiceClient
 		conn          *grpc.ClientConn
-		httpClient    = &http.Client{Timeout: 5 * time.Second}
+		httpClient    = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
 	)
 
 	if *mode == "grpc" {
+		creds := insecure.NewCredentials()
+		if tlsCfg != nil {
+			creds = credentials.NewTLS(tlsCfg)
+		}
+		if token != "" {
+			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		}
 		var err error
-		conn, err = grpc.NewClient(*grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(*grpcAddr, grpc.WithTransportCredentials(creds))
 		if err != nil {
 			log.Fatalf("connect otlp grpc: %v", err)
 		}
@@ -83,9 +110,9 @@ func main() {
 					_, err = metricsClient.Export(ctx, mReq)
 				}
 			} else {
-				err = postProto(ctx, httpClient, *httpURL+"/v1/traces", tReq)
+				err = postProto(ctx, httpClient, token, *httpURL+"/v1/traces", tReq)
 				if err == nil {
-					err = postProto(ctx, httpClient, *httpURL+"/v1/metrics", mReq)
+					err = postProto(ctx, httpClient, token, *httpURL+"/v1/metrics", mReq)
 				}
 			}
 			if err != nil {
@@ -97,7 +124,7 @@ func main() {
 	}
 }
 
-func postProto(ctx context.Context, client *http.Client, url string, msg proto.Message) error {
+func postProto(ctx context.Context, client *http.Client, token, url string, msg proto.Message) error {
 	data, err := proto.Marshal(msg)
 	if err != nil {
 		return err
@@ -107,6 +134,9 @@ func postProto(ctx context.Context, client *http.Client, url string, msg proto.M
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-protobuf")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

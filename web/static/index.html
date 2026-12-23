@@ -20,6 +20,7 @@
       <nav class="nav-tabs" role="tablist">
         <button class="nav-tab active" data-tab="traces" type="button">Traces</button>
         <button class="nav-tab" data-tab="metrics" type="button">Metrics</button>
+        <button class="nav-tab" data-tab="logs" type="button">Logs</button>
         <button class="nav-tab" data-tab="services" type="button">Services</button>
         <button class="nav-tab" data-tab="cluster" type="button">Cluster &amp; Storage</button>
       </nav>
@@ -121,6 +122,50 @@
               <div class="empty-state">No trace selected.</div>
             </div>
             <div id="spanInspector" class="span-inspector hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- LOGS TAB -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card filter-card">
+          <form id="logFilterForm" class="filter-grid">
+            <label>Service
+              <input type="text" id="logService" placeholder="all services">
+            </label>
+            <label>Severity
+              <select id="logSeverity">
+                <option value="">Any</option>
+                <option value="DEBUG">DEBUG and above</option>
+                <option value="INFO">INFO and above</option>
+                <option value="WARN">WARN and above</option>
+                <option value="ERROR">ERROR and above</option>
+              </select>
+            </label>
+            <label>Text
+              <input type="text" id="logText" placeholder="contained in the body">
+            </label>
+            <label>Trace ID
+              <input type="text" id="logTraceID" placeholder="exact hex id">
+            </label>
+            <div class="filter-actions">
+              <button class="btn btn-primary" type="submit">Search</button>
+              <a class="btn btn-ghost" href="/api/v1/export/logs.arrow" download="logs.arrow">Arrow IPC</a>
+            </div>
+          </form>
+        </div>
+        <div class="card table-card">
+          <div class="card-header">
+            <h3>Log Records</h3>
+            <span class="muted" id="logListMeta">0 records</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Time</th><th>Severity</th><th>Service</th><th>Body</th><th>Trace</th></tr>
+              </thead>
+              <tbody id="logsTableBody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -243,18 +288,18 @@
               </label>
               <div class="form-row-2">
                 <label>Latency Threshold (ms)
-                  <input type="number" id="polLatencyMs" min="0" step="50">
+                  <input type="number" id="polLatencyMs" min="0" step="any">
                 </label>
                 <label>Probabilistic Rate (0–1)
-                  <input type="number" id="polProbRate" min="0" max="1" step="0.05">
+                  <input type="number" id="polProbRate" min="0" max="1" step="any">
                 </label>
               </div>
               <div class="form-row-2">
                 <label>Decision Wait (sec)
-                  <input type="number" id="polWaitSec" min="0.5" max="60" step="0.5">
+                  <input type="number" id="polWaitSec" min="0.5" max="60" step="any">
                 </label>
                 <label>Rate Limit (traces/sec, 0=off)
-                  <input type="number" id="polRateLimit" min="0" step="1">
+                  <input type="number" id="polRateLimit" min="0" step="any">
                 </label>
               </div>
               <button class="btn btn-primary" type="submit">Apply Policies</button>

@@ -29,6 +29,7 @@ func TracesSchema() *arrow.Schema {
 		{Name: "span_attrs", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "events_json", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "node_id", Type: arrow.BinaryTypes.String, Nullable: false},
+		{Name: "links_json", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
 }
 
@@ -48,6 +49,7 @@ func MetricsSchema() *arrow.Schema {
 		{Name: "resource_attrs", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "attributes", Type: arrow.BinaryTypes.String, Nullable: false},
 		{Name: "node_id", Type: arrow.BinaryTypes.String, Nullable: false},
+		{Name: "exp_histogram_json", Type: arrow.BinaryTypes.String, Nullable: false},
 	}, nil)
 }
 
@@ -75,6 +77,7 @@ func BuildSpansRecord(alloc memory.Allocator, spans []model.Span) arrow.RecordBa
 		b.Field(13).(*array.StringBuilder).Append(marshalJSONOrEmpty(sp.SpanAttrs))
 		b.Field(14).(*array.StringBuilder).Append(marshalJSONOrEmpty(sp.Events))
 		b.Field(15).(*array.StringBuilder).Append(sp.NodeID)
+		b.Field(16).(*array.StringBuilder).Append(marshalJSONOrEmpty(sp.Links))
 	}
 	return b.NewRecordBatch()
 }
@@ -100,6 +103,7 @@ func BuildMetricsRecord(alloc memory.Allocator, points []model.MetricPoint) arro
 		b.Field(10).(*array.StringBuilder).Append(marshalJSONOrEmpty(p.ResourceAttrs))
 		b.Field(11).(*array.StringBuilder).Append(marshalJSONOrEmpty(p.Attributes))
 		b.Field(12).(*array.StringBuilder).Append(p.NodeID)
+		b.Field(13).(*array.StringBuilder).Append(marshalJSONOrEmpty(p.ExpHistogram))
 	}
 	return b.NewRecordBatch()
 }
@@ -139,9 +143,11 @@ func RecordToSpans(rec arrow.RecordBatch) []model.Span {
 	for i := 0; i < n; i++ {
 		var resAttrs, spanAttrs map[string]string
 		var events []model.SpanEvent
+		var links []model.SpanLink // files of earlier versions have none
 		unmarshalJSON(getStr("resource_attrs", i), &resAttrs)
 		unmarshalJSON(getStr("span_attrs", i), &spanAttrs)
 		unmarshalJSON(getStr("events_json", i), &events)
+		unmarshalJSON(getStr("links_json", i), &links)
 
 		out[i] = model.Span{
 			TraceID:           getStr("trace_id", i),
@@ -159,6 +165,7 @@ func RecordToSpans(rec arrow.RecordBatch) []model.Span {
 			ResourceAttrs:     resAttrs,
 			SpanAttrs:         spanAttrs,
 			Events:            events,
+			Links:             links,
 			NodeID:            getStr("node_id", i),
 		}
 	}
@@ -222,9 +229,11 @@ func RecordToMetrics(rec arrow.RecordBatch) []model.MetricPoint {
 	for i := 0; i < n; i++ {
 		var resAttrs, attrs map[string]string
 		var buckets []model.HistogramBucket
+		var expHistogram *model.ExpHistogram // files of earlier versions have none
 		unmarshalJSON(getStr("resource_attrs", i), &resAttrs)
 		unmarshalJSON(getStr("attributes", i), &attrs)
 		unmarshalJSON(getStr("buckets_json", i), &buckets)
+		unmarshalJSON(getStr("exp_histogram_json", i), &expHistogram)
 
 		out[i] = model.MetricPoint{
 			TimestampUnixNano: getI64("timestamp_ns", i),
@@ -237,6 +246,7 @@ func RecordToMetrics(rec arrow.RecordBatch) []model.MetricPoint {
 			Count:             getU64("count", i),
 			Sum:               getF64("sum", i),
 			Buckets:           buckets,
+			ExpHistogram:      expHistogram,
 			ResourceAttrs:     resAttrs,
 			Attributes:        attrs,
 			NodeID:            getStr("node_id", i),
@@ -261,6 +271,14 @@ func marshalJSONOrEmpty(v any) string {
 		}
 	case []model.SpanEvent:
 		if len(t) == 0 {
+			return ""
+		}
+	case []model.SpanLink:
+		if len(t) == 0 {
+			return ""
+		}
+	case *model.ExpHistogram:
+		if t == nil {
 			return ""
 		}
 	case []model.HistogramBucket:

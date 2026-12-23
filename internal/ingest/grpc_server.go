@@ -2,14 +2,23 @@ package ingest
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"sync/atomic"
+	"time"
 
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	_ "google.golang.org/grpc/encoding/gzip" // OTLP exporters commonly compress with gzip
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/stratum-otel/collector/internal/auth"
 	"github.com/stratum-otel/collector/internal/model"
 )
 
@@ -19,14 +28,21 @@ type TraceConsumer func(ctx context.Context, spans []model.Span)
 // MetricConsumer handles ingested canonical metric points.
 type MetricConsumer func(ctx context.Context, points []model.MetricPoint)
 
-// GRPCServer accepts OTLP gRPC trace and metric export requests.
+// LogConsumer handles ingested canonical log records.
+type LogConsumer func(ctx context.Context, records []model.LogRecord)
+
+// GRPCServer accepts OTLP gRPC trace, metric and log export requests.
 type GRPCServer struct {
 	collectortracepb.UnimplementedTraceServiceServer
 
 	nodeID         string
 	onTraces       TraceConsumer
 	onMetrics      MetricConsumer
+	onLogs         LogConsumer // nil refuses logs
 	server         *grpc.Server
+	token          string
+	tlsConfig      *tls.Config
+	memory         *MemoryLimiter
 	listener       net.Listener
 	ingestedSpans  atomic.Uint64
 	ingestedPoints atomic.Uint64
@@ -38,16 +54,57 @@ func NewGRPCServer(nodeID string, onTraces TraceConsumer, onMetrics MetricConsum
 		nodeID:    nodeID,
 		onTraces:  onTraces,
 		onMetrics: onMetrics,
-		server:    grpc.NewServer(),
 	}
-	collectortracepb.RegisterTraceServiceServer(gs.server, gs)
-	collectormetricspb.RegisterMetricsServiceServer(gs.server, &metricsServiceAdapter{parent: gs})
+	gs.server = gs.newServer()
 	return gs
+}
+
+// Secure requires token from clients when it is non-empty and serves TLS when tlsCfg is non-nil.
+// Call it before Start.
+func (g *GRPCServer) Secure(token string, tlsCfg *tls.Config) {
+	g.token = token
+	g.tlsConfig = tlsCfg
+}
+
+// LimitMemory makes the server refuse data with the retryable code Unavailable while limiter is
+// full. Call it before Start.
+func (g *GRPCServer) LimitMemory(limiter *MemoryLimiter) {
+	g.memory = limiter
+}
+
+// AcceptLogs makes the server offer the OTLP logs service. Call it before Start.
+func (g *GRPCServer) AcceptLogs(onLogs LogConsumer) {
+	g.onLogs = onLogs
+}
+
+func (g *GRPCServer) newServer() *grpc.Server {
+	opts := []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(maxOTLPBodyBytes),
+		grpc.UnaryInterceptor(auth.UnaryInterceptor(g.token)),
+	}
+	if g.tlsConfig != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(g.tlsConfig)))
+	}
+	srv := grpc.NewServer(opts...)
+	collectortracepb.RegisterTraceServiceServer(srv, g)
+	collectormetricspb.RegisterMetricsServiceServer(srv, &metricsServiceAdapter{parent: g})
+	if g.onLogs != nil {
+		collectorlogspb.RegisterLogsServiceServer(srv, &logsServiceAdapter{parent: g})
+	}
+	return srv
 }
 
 // Export implements OTLP TraceService.Export.
 func (g *GRPCServer) Export(ctx context.Context, req *collectortracepb.ExportTraceServiceRequest) (*collectortracepb.ExportTraceServiceResponse, error) {
+	reserved, err := g.memory.Reserve(int64(proto.Size(req)))
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	defer reserved.Release()
 	spans := model.ConvertOTLPTraces(req, g.nodeID)
+	if err := reserved.Resize(model.ApproxBytes(spans)); err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	if len(spans) > 0 {
 		g.ingestedSpans.Add(uint64(len(spans)))
 		if g.onTraces != nil {
@@ -64,7 +121,15 @@ type metricsServiceAdapter struct {
 }
 
 func (m *metricsServiceAdapter) Export(ctx context.Context, req *collectormetricspb.ExportMetricsServiceRequest) (*collectormetricspb.ExportMetricsServiceResponse, error) {
+	reserved, err := m.parent.memory.Reserve(int64(proto.Size(req)))
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	defer reserved.Release()
 	pts := model.ConvertOTLPMetrics(req, m.parent.nodeID)
+	if err := reserved.Resize(model.ApproxBytes(pts)); err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	if len(pts) > 0 {
 		m.parent.ingestedPoints.Add(uint64(len(pts)))
 		if m.parent.onMetrics != nil {
@@ -74,12 +139,31 @@ func (m *metricsServiceAdapter) Export(ctx context.Context, req *collectormetric
 	return &collectormetricspb.ExportMetricsServiceResponse{}, nil
 }
 
+// logsServiceAdapter does for logs what metricsServiceAdapter does for metrics.
+type logsServiceAdapter struct {
+	collectorlogspb.UnimplementedLogsServiceServer
+	parent *GRPCServer
+}
+
+func (l *logsServiceAdapter) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	reserved, err := l.parent.memory.Reserve(int64(proto.Size(req)))
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	defer reserved.Release()
+	records := model.ConvertOTLPLogs(req, l.parent.nodeID, time.Now())
+	if err := reserved.Resize(model.ApproxBytes(records)); err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	if len(records) > 0 {
+		l.parent.onLogs(ctx, records)
+	}
+	return &collectorlogspb.ExportLogsServiceResponse{}, nil
+}
+
 // Start binds addr and starts serving OTLP gRPC traffic asynchronously.
 func (g *GRPCServer) Start(addr string) error {
-	// Rebuild server so MetricsService uses the distinct adapter method.
-	g.server = grpc.NewServer()
-	collectortracepb.RegisterTraceServiceServer(g.server, g)
-	collectormetricspb.RegisterMetricsServiceServer(g.server, &metricsServiceAdapter{parent: g})
+	g.server = g.newServer() // picks up the settings made since NewGRPCServer
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

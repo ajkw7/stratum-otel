@@ -49,3 +49,23 @@ jobs:
           tags: stratum-otel:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  chart:
+    name: Helm chart (kind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: helm lint charts/stratum-otel --strict --set auth.token=ci
+
+      - name: Build image
+        run: docker build -t stratum-otel:e2e .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: stratum-e2e
+
+      - name: Install, send traces, grow the cluster
+        run: bash scripts/chart-e2e.sh

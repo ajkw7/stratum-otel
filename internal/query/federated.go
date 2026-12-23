@@ -25,9 +25,7 @@ func NewFederatedEngine(local *Engine, clusterMgr *cluster.Manager) *FederatedEn
 	return &FederatedEngine{
 		local:      local,
 		clusterMgr: clusterMgr,
-		httpClient: &http.Client{
-			Timeout: 3 * time.Second,
-		},
+		httpClient: clusterMgr.PeerClient(3 * time.Second),
 	}
 }
 
@@ -215,27 +213,28 @@ func (f *FederatedEngine) ListMetricNames(ctx context.Context, localOnly bool) (
 
 // QueryMetrics runs a metric query locally and merges peer series when federated.
 func (f *FederatedEngine) QueryMetrics(ctx context.Context, q MetricQuery, rawQuery url.Values, localOnly bool) (*MetricQueryResult, error) {
-	res, err := f.local.QueryMetrics(q)
-	if err != nil {
-		return nil, err
-	}
 	if localOnly {
-		return res, nil
+		return f.local.QueryMetrics(q)
 	}
 	peers := f.clusterMgr.HealthyRemotePeers()
-	if len(peers) == 0 {
-		return res, nil
+	q.Partials = len(peers) > 0
+	res, err := f.local.QueryMetrics(q)
+	if err != nil || len(peers) == 0 {
+		return res, err
 	}
 
-	seriesMap := make(map[string]map[int64][]float64)
-	for _, s := range res.Series {
-		for _, pt := range s.Points {
+	seriesMap := make(map[string]map[int64][]TimeSeriesPoint)
+	addSeries := func(series []MetricSeries) {
+		for _, s := range series {
 			if seriesMap[s.Label] == nil {
-				seriesMap[s.Label] = make(map[int64][]float64)
+				seriesMap[s.Label] = make(map[int64][]TimeSeriesPoint)
 			}
-			seriesMap[s.Label][pt.TimestampNs] = append(seriesMap[s.Label][pt.TimestampNs], pt.Value)
+			for _, pt := range s.Points {
+				seriesMap[s.Label][pt.TimestampNs] = append(seriesMap[s.Label][pt.TimestampNs], pt)
+			}
 		}
 	}
+	addSeries(res.Series)
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -245,21 +244,18 @@ func (f *FederatedEngine) QueryMetrics(ctx context.Context, q MetricQuery, rawQu
 			defer wg.Done()
 			qp := cloneQuery(rawQuery)
 			qp.Set("local_only", "true")
+			qp.Set("partials", "true")
 			var pr MetricQueryResult
 			if err := f.getJSON(ctx, p.HTTPAddr+"/api/v1/metrics/query?"+qp.Encode(), &pr); err == nil {
+				if needsPartials(res.Aggregation) {
+					f.fillMissingPartials(ctx, p, qp, pr.Series)
+				}
 				mu.Lock()
 				res.NodesQueried = append(res.NodesQueried, p.ID)
 				if res.Unit == "" && pr.Unit != "" {
 					res.Unit = pr.Unit
 				}
-				for _, s := range pr.Series {
-					for _, pt := range s.Points {
-						if seriesMap[s.Label] == nil {
-							seriesMap[s.Label] = make(map[int64][]float64)
-						}
-						seriesMap[s.Label][pt.TimestampNs] = append(seriesMap[s.Label][pt.TimestampNs], pt.Value)
-					}
-				}
+				addSeries(pr.Series)
 				mu.Unlock()
 			}
 		}(peer)
@@ -283,13 +279,53 @@ func (f *FederatedEngine) QueryMetrics(ctx context.Context, q MetricQuery, rawQu
 		for _, ts := range tsList {
 			pts = append(pts, TimeSeriesPoint{
 				TimestampNs: ts,
-				Value:       aggregate(seriesMap[l][ts], q.Aggregation),
+				Value:       mergePoints(seriesMap[l][ts], res.Aggregation),
 			})
 		}
 		mergedSeries = append(mergedSeries, MetricSeries{Label: l, Points: pts})
 	}
 	res.Series = mergedSeries
 	return res, nil
+}
+
+// fillMissingPartials handles peers that predate partial results. Their counts come from a second
+// query, so averages stay exact. For p95 the peer's own p95 stands for all its values, which is
+// only an approximation.
+func (f *FederatedEngine) fillMissingPartials(ctx context.Context, p cluster.NodeInfo, qp url.Values, series []MetricSeries) {
+	missing := false
+	for _, s := range series {
+		for _, pt := range s.Points {
+			missing = missing || pt.Count == 0
+		}
+	}
+	if !missing {
+		return
+	}
+	type key struct {
+		label string
+		ts    int64
+	}
+	counts := make(map[key]uint64)
+	qp.Set("agg", "count")
+	var cr MetricQueryResult
+	if err := f.getJSON(ctx, p.HTTPAddr+"/api/v1/metrics/query?"+qp.Encode(), &cr); err == nil {
+		for _, s := range cr.Series {
+			for _, pt := range s.Points {
+				counts[key{s.Label, pt.TimestampNs}] = uint64(pt.Value)
+			}
+		}
+	}
+	for _, s := range series {
+		for i := range s.Points {
+			pt := &s.Points[i]
+			if pt.Count > 0 {
+				continue
+			}
+			pt.Count = max(counts[key{s.Label, pt.TimestampNs}], 1)
+			pt.Sum = pt.Value * float64(pt.Count)
+			pt.Samples = []float64{pt.Value}
+		}
+	}
 }
 
 // ServiceOverview returns RED metrics and dependency edges across the cluster.

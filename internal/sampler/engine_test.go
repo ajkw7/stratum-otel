@@ -70,3 +70,51 @@ func TestTailSamplerPolicies(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
+
+func TestLateSpansFollowTheirTrace(t *testing.T) {
+	var kept []model.Span
+	eng := NewEngine(config.SamplerConfig{DecisionWait: time.Hour, ErrorPolicy: true}, func(spans []model.Span) {
+		kept = append(kept, spans...)
+	})
+	eng.maxDecisions = 2
+
+	eng.Ingest([]model.Span{{TraceID: "bad", SpanID: "b1", StatusCode: "ERROR"}, {TraceID: "good", SpanID: "g1", StatusCode: "OK"}})
+	eng.FlushAll()
+	eng.Ingest([]model.Span{{TraceID: "bad", SpanID: "b2", StatusCode: "OK"}, {TraceID: "good", SpanID: "g2", StatusCode: "ERROR"}})
+	eng.FlushAll()
+
+	if len(kept) != 2 || kept[1].SpanID != "b2" || kept[1].SamplingPolicy != "error" {
+		t.Fatalf("want both spans of the kept trace only, got %+v", kept)
+	}
+	st := eng.Stats()
+	if st.LateSpans != 2 || st.TracesReceived != 2 || st.TracesEvaluated != 2 || st.SpansKept != 2 || st.SpansDropped != 2 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+
+	// A third decision pushes out the least recently used one, "bad" having been used first.
+	eng.Ingest([]model.Span{{TraceID: "other", SpanID: "o1"}})
+	eng.FlushAll()
+	eng.Ingest([]model.Span{{TraceID: "bad", SpanID: "b3"}})
+	if st := eng.Stats(); st.RememberedDecisions != 2 || st.ActiveBufferedTraces != 1 {
+		t.Fatalf("decisions are not bounded: %+v", st)
+	}
+}
+
+func TestBufferedBytesFollowUndecidedTraces(t *testing.T) {
+	eng := NewEngine(config.SamplerConfig{DecisionWait: time.Hour, MaxBufferedTraces: 1, ProbabilisticRate: 1}, nil)
+	a := model.Span{TraceID: "a", SpanID: "1", SpanAttrs: map[string]string{"k": "v"}}
+	b := model.Span{TraceID: "b", SpanID: "1"}
+	eng.Ingest([]model.Span{a, a})
+	if got, want := eng.BufferedBytes(), 2*a.ApproxBytes(); got != want {
+		t.Errorf("got %d, want %d", got, want)
+	}
+	time.Sleep(time.Millisecond)
+	eng.Ingest([]model.Span{b}) // pushes a out
+	if got, want := eng.BufferedBytes(), b.ApproxBytes(); got != want {
+		t.Errorf("after an early decision: got %d, want %d", got, want)
+	}
+	eng.FlushAll()
+	if got := eng.BufferedBytes(); got != 0 {
+		t.Errorf("after all decisions: got %d", got)
+	}
+}

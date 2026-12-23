@@ -96,6 +96,24 @@ func TestQueryEngineTracesMetricsAndServices(t *testing.T) {
 		t.Fatalf("service filter failed: %+v err=%v", svc, err)
 	}
 
+	// Service and time filters select the trace; its summary still covers every span.
+	for name, f := range map[string]TraceFilter{
+		"service": {Service: "order-svc"},
+		"time":    {StartNs: base + 190e6, EndNs: base + 500e6},
+	} {
+		got, err := eng.QueryTraces(f)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s filter: %+v err=%v", name, got, err)
+		}
+		if s := got[0]; s.SpanCount != 3 || s.DurationNs != 200e6 || !s.HasError || s.RootService != "api-gateway" || len(s.Services) != 3 {
+			t.Fatalf("%s filter summarized part of the trace: %+v", name, s)
+		}
+	}
+	none, err := eng.QueryTraces(TraceFilter{Service: "order-svc", SpanName: "Charge"})
+	if err != nil || len(none) != 0 {
+		t.Fatalf("span name must match within the filtered service: %+v err=%v", none, err)
+	}
+
 	// 2. GetTrace waterfall depth calculation
 	detail, err := eng.GetTrace("tr-1")
 	if err != nil || detail == nil || len(detail.Spans) != 3 {

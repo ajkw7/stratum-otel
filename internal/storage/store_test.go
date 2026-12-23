@@ -2,6 +2,9 @@ package storage
 
 import (
 	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -103,5 +106,118 @@ func TestParquetPersistenceAndArrowIPC(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Fatalf("expected 1 row in Arrow IPC stream, got %d", rows)
+	}
+}
+
+// blockDir makes every write below dir fail until the returned function is called.
+func blockDir(t *testing.T, dir string) (unblock func()) {
+	t.Helper()
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFailedWritesAreRequeued(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, config.StorageConfig{FlushInterval: time.Hour, MaxBatchRows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	unblock := blockDir(t, filepath.Join(dir, "traces"))
+
+	now := time.Now().UnixNano()
+	span := func(i int) model.Span {
+		return model.Span{TraceID: fmt.Sprintf("t%d", i), SpanID: "s", StartTimeUnixNano: now, EndTimeUnixNano: now}
+	}
+	// Reaches MaxBatchRows, so the write is attempted here and fails.
+	st.AppendSpans([]model.Span{span(1), span(2)})
+	st.AppendMetrics([]model.MetricPoint{{TimestampUnixNano: now, Name: "m", Value: 1}})
+	if got, _ := st.QuerySpans(SpanFilter{}); len(got) != 2 {
+		t.Fatalf("expected the failed batch to stay queryable, got %d spans", len(got))
+	}
+	if st.Stats().FlushErrors != 1 {
+		t.Fatalf("expected 1 flush error, got %+v", st.Stats())
+	}
+
+	// A span write failure must not hold back metrics.
+	trRows, mRows, err := st.FlushNow()
+	if err == nil || trRows != 0 || mRows != 1 {
+		t.Fatalf("expected only metrics to flush, got tr=%d m=%d err=%v", trRows, mRows, err)
+	}
+
+	unblock()
+	trRows, _, err = st.FlushNow()
+	if err != nil || trRows != 2 {
+		t.Fatalf("expected the retry to write 2 spans, got %d err=%v", trRows, err)
+	}
+	stats := st.Stats()
+	if stats.TraceRowsDisk != 2 || stats.MetricRowsDisk != 1 || stats.TraceRowsBuffered != 0 || stats.TraceRowsDropped != 0 {
+		t.Fatalf("unexpected stats after retry: %+v", stats)
+	}
+}
+
+func TestRequeuedRowsAreBounded(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, config.StorageConfig{FlushInterval: time.Hour, MaxBatchRows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := blockDir(t, filepath.Join(dir, "metrics"))
+
+	limit := 2 * maxBufferedBatches
+	for i := 0; i < limit+5; i++ {
+		st.AppendMetrics([]model.MetricPoint{{TimestampUnixNano: int64(i + 1), Name: "m", Value: float64(i)}})
+	}
+	pts, _ := st.QueryMetrics(MetricFilter{})
+	if len(pts) != limit || pts[0].Value != 5 {
+		t.Fatalf("expected the newest %d points, got %d starting at %+v", limit, len(pts), pts[0])
+	}
+	if got := st.Stats().MetricRowsDropped; got != 5 {
+		t.Fatalf("expected 5 dropped rows, got %d", got)
+	}
+	unblock()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBufferedBytesFollowTheRows(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, config.StorageConfig{FlushInterval: time.Hour, MaxBatchRows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	span := model.Span{TraceID: "t", SpanID: "s", SpanAttrs: map[string]string{"k": "v"}, StartTimeUnixNano: 1, EndTimeUnixNano: 2}
+	point := model.MetricPoint{Name: "m", TimestampUnixNano: 1}
+	st.AppendSpans([]model.Span{span})
+	st.AppendMetrics([]model.MetricPoint{point})
+	if got, want := st.BufferedBytes(), span.ApproxBytes()+point.ApproxBytes(); got != want {
+		t.Errorf("buffered: got %d, want %d", got, want)
+	}
+	if _, _, err := st.FlushNow(); err != nil || st.BufferedBytes() != 0 {
+		t.Errorf("flushed: %d bytes, %v", st.BufferedBytes(), err)
+	}
+
+	// Rows whose write failed still count, and those dropped for lack of room do not.
+	if err := os.RemoveAll(filepath.Join(dir, "metrics")); err != nil {
+		t.Fatal(err)
+	}
+	unblock := blockDir(t, filepath.Join(dir, "metrics"))
+	limit := 2 * maxBufferedBatches
+	for range limit + 5 {
+		st.AppendMetrics([]model.MetricPoint{point})
+	}
+	if got, want := st.BufferedBytes(), int64(limit)*point.ApproxBytes(); got != want {
+		t.Errorf("while writes fail: got %d, want %d", got, want)
+	}
+	unblock()
+	if err := st.Close(); err != nil || st.BufferedBytes() != 0 {
+		t.Errorf("closed: %d bytes, %v", st.BufferedBytes(), err)
 	}
 }

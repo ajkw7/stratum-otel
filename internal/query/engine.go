@@ -50,12 +50,18 @@ type MetricQuery struct {
 	StepSeconds int64
 	Aggregation string // avg, sum, min, max, count, p95
 	GroupBy     string
+	Partials    bool // add what another node needs to merge the points with its own
 }
 
 // TimeSeriesPoint is a single bucketed metric point.
 type TimeSeriesPoint struct {
 	TimestampNs int64   `json:"timestamp_ns"`
 	Value       float64 `json:"value"`
+
+	// Set only for MetricQuery.Partials.
+	Count   uint64    `json:"count,omitempty"`
+	Sum     float64   `json:"sum,omitempty"`
+	Samples []float64 `json:"samples,omitempty"` // p95 only: sorted, at most maxPartialSamples
 }
 
 // MetricSeries represents one labeled line in a metric query result.
@@ -114,6 +120,16 @@ func (e *Engine) QueryTraces(filter TraceFilter) ([]model.TraceSummary, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	// The service and time predicates select traces. Summaries need every span of those traces.
+	if len(spans) > 0 && (filter.Service != "" || filter.StartNs > 0 || filter.EndNs > 0) {
+		ids := make(map[string]struct{})
+		for _, sp := range spans {
+			ids[sp.TraceID] = struct{}{}
+		}
+		if spans, err = e.store.QuerySpans(storage.SpanFilter{TraceIDs: ids}); err != nil {
+			return nil, err
+		}
 	}
 
 	byTrace := make(map[string][]model.Span)
@@ -319,10 +335,14 @@ func (e *Engine) QueryMetrics(q MetricQuery) (*MetricQueryResult, error) {
 
 		pts := make([]TimeSeriesPoint, 0, len(tsList))
 		for _, ts := range tsList {
-			pts = append(pts, TimeSeriesPoint{
+			pt := TimeSeriesPoint{
 				TimestampNs: ts,
 				Value:       aggregate(bMap[ts], q.Aggregation),
-			})
+			}
+			if q.Partials {
+				addPartials(&pt, bMap[ts], q.Aggregation)
+			}
+			pts = append(pts, pt)
 		}
 		series = append(series, MetricSeries{Label: l, Points: pts})
 	}
@@ -488,6 +508,10 @@ func matchesTraceFilter(spans []model.Span, f TraceFilter) bool {
 		}
 		if !svcMatch && sp.ServiceName == f.Service {
 			svcMatch = true
+		}
+		// With a service filter, the name and attribute must match a span of that service.
+		if f.Service != "" && sp.ServiceName != f.Service {
+			continue
 		}
 		if !opMatch && strings.Contains(strings.ToLower(sp.Name), opLower) {
 			opMatch = true

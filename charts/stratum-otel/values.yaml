@@ -1,0 +1,43 @@
+# Nodes of the cluster. Change it with `helm upgrade`, not `kubectl scale`: every node is started with
+# the list of all of them. When it shrinks, the data of the removed nodes can no longer be queried. It
+# stays on their volumes.
+replicaCount: 3
+
+image:
+  repository: ghcr.io/ajkw7/stratum-otel
+  tag: "" # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+auth:
+  # A Secret in the release's namespace whose key `token` holds the token that clients and nodes send.
+  existingSecret: ""
+  # Or the token itself, for which the chart then creates a Secret. Helm also stores it with the release.
+  token: ""
+  # Or no token: whoever reaches the Service can then write, read and export all telemetry.
+  allowUnauthenticated: false
+
+# Further flags of the collector, for example ["--retention=168h", "--probabilistic-rate=0.5"].
+extraArgs: []
+
+# Telemetry held in memory before new data is refused. Not a limit on the process, so keep
+# resources.limits.memory well above it.
+memoryLimitMiB: 512
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1536Mi
+
+# One volume per node. By default nothing is ever deleted: set --retention, or watch the size.
+persistence:
+  size: 10Gi
+  storageClass: "" # default: the cluster's
+
+service:
+  type: ClusterIP
+
+nodeSelector: {}
+tolerations: []

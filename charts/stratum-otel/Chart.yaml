@@ -1,0 +1,11 @@
+apiVersion: v2
+name: stratum-otel
+description: OpenTelemetry collector cluster with tail-based sampling, Parquet storage and a query UI
+type: application
+version: 0.1.0
+# The image tag, which the release workflow takes from the release's tag.
+appVersion: v0.1.0
+kubeVersion: ">=1.30.0-0" # preStop sleep
+home: https://github.com/ajkw7/stratum-otel
+sources:
+  - https://github.com/ajkw7/stratum-otel

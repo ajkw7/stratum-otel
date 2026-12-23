@@ -1,0 +1,40 @@
+{{- $name := include "stratum.fullname" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "stratum.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+      appProtocol: kubernetes.io/h2c
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Gives every node the name under which the others reach it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-headless
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # Nodes probe each other themselves, and must find those that have just started.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "stratum.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

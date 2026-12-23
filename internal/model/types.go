@@ -7,6 +7,14 @@ type SpanEvent struct {
 	Attributes   map[string]string `json:"attributes,omitempty"`
 }
 
+// SpanLink points from a span to another one, usually in a different trace.
+type SpanLink struct {
+	TraceID    string            `json:"trace_id"`
+	SpanID     string            `json:"span_id"`
+	TraceState string            `json:"trace_state,omitempty"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+}
+
 // Span is the canonical representation of an ingested OpenTelemetry span.
 type Span struct {
 	TraceID           string            `json:"trace_id"`
@@ -24,13 +32,37 @@ type Span struct {
 	ResourceAttrs     map[string]string `json:"resource_attrs,omitempty"`
 	SpanAttrs         map[string]string `json:"span_attrs,omitempty"`
 	Events            []SpanEvent       `json:"events,omitempty"`
+	Links             []SpanLink        `json:"links,omitempty"`
 	NodeID            string            `json:"node_id,omitempty"`
+
+	// WALRow is the row's number in this node's write-ahead log, or zero.
+	WALRow uint64 `json:"-"`
 }
+
+// LogRow returns s.WALRow.
+func (s Span) LogRow() uint64 { return s.WALRow }
 
 // HistogramBucket represents a single bucket boundary and count for histogram metrics.
 type HistogramBucket struct {
 	UpperBound float64 `json:"upper_bound"`
 	Count      uint64  `json:"count"`
+}
+
+// ExpBuckets holds one side of an exponential histogram: Counts[i] values had a magnitude above
+// base^(Offset+i) and up to base^(Offset+i+1).
+type ExpBuckets struct {
+	Offset int32    `json:"offset"`
+	Counts []uint64 `json:"counts,omitempty"`
+}
+
+// ExpHistogram holds the buckets of an exponential histogram as they were received. Their base is
+// 2^(2^-Scale).
+type ExpHistogram struct {
+	Scale         int32      `json:"scale"`
+	ZeroCount     uint64     `json:"zero_count,omitempty"`
+	ZeroThreshold float64    `json:"zero_threshold,omitempty"`
+	Positive      ExpBuckets `json:"positive"`
+	Negative      ExpBuckets `json:"negative"`
 }
 
 // MetricPoint is the canonical representation of an ingested OpenTelemetry metric data point.
@@ -45,10 +77,39 @@ type MetricPoint struct {
 	Count             uint64            `json:"count,omitempty"`
 	Sum               float64           `json:"sum,omitempty"`
 	Buckets           []HistogramBucket `json:"buckets,omitempty"`
+	ExpHistogram      *ExpHistogram     `json:"exp_histogram,omitempty"`
 	ResourceAttrs     map[string]string `json:"resource_attrs,omitempty"`
 	Attributes        map[string]string `json:"attributes,omitempty"`
 	NodeID            string            `json:"node_id,omitempty"`
+
+	// WALRow is the row's number in this node's write-ahead log, or zero.
+	WALRow uint64 `json:"-"`
 }
+
+// LogRow returns p.WALRow.
+func (p MetricPoint) LogRow() uint64 { return p.WALRow }
+
+// LogRecord is the canonical representation of an ingested OpenTelemetry log record.
+type LogRecord struct {
+	TimestampUnixNano int64             `json:"timestamp_unix_nano"` // when observed, if the source gave no time
+	ObservedUnixNano  int64             `json:"observed_unix_nano,omitempty"`
+	ServiceName       string            `json:"service_name"`
+	SeverityNumber    int32             `json:"severity_number"` // 1 to 24, or 0 if unknown
+	SeverityText      string            `json:"severity_text,omitempty"`
+	Body              string            `json:"body"`
+	EventName         string            `json:"event_name,omitempty"`
+	TraceID           string            `json:"trace_id,omitempty"`
+	SpanID            string            `json:"span_id,omitempty"`
+	ResourceAttrs     map[string]string `json:"resource_attrs,omitempty"`
+	Attributes        map[string]string `json:"attributes,omitempty"`
+	NodeID            string            `json:"node_id,omitempty"`
+
+	// WALRow is the row's number in this node's write-ahead log, or zero.
+	WALRow uint64 `json:"-"`
+}
+
+// LogRow returns r.WALRow.
+func (r LogRecord) LogRow() uint64 { return r.WALRow }
 
 // TraceSummary aggregates key metadata for a trace in search results.
 type TraceSummary struct {
