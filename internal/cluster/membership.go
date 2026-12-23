@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"sync"
@@ -39,6 +40,9 @@ type Manager struct {
 	selfNode   NodeInfo
 	ring       *HashRing
 	httpClient *http.Client
+	transport  *peerTransport
+
+	failureThreshold int
 
 	mu       sync.RWMutex
 	peers    map[string]*peerState
@@ -55,6 +59,7 @@ type Manager struct {
 type peerState struct {
 	info     NodeInfo
 	lastSeen time.Time
+	failures int // probes failed in a row
 }
 
 // NewManager creates a cluster Manager for self and configured peers.
@@ -89,16 +94,56 @@ func NewManager(nodeID, selfURL string, peers []config.PeerConfig) *Manager {
 	}
 
 	m := &Manager{
-		selfNode: self,
-		ring:     NewHashRing(defaultReplicas),
-		httpClient: &http.Client{
-			Timeout: 2 * time.Second,
-		},
-		peers:  peerMap,
-		stopCh: make(chan struct{}),
+		selfNode:  self,
+		ring:      NewHashRing(defaultReplicas),
+		transport: &peerTransport{base: http.DefaultTransport},
+		peers:     peerMap,
+		stopCh:    make(chan struct{}),
+
+		failureThreshold: config.DefaultPeerFailureThreshold,
 	}
+	m.httpClient = m.PeerClient(2 * time.Second)
 	m.rebuildRing()
 	return m
+}
+
+// peerTransport adds the cluster's auth token to requests.
+type peerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *peerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.token != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	return t.base.RoundTrip(req)
+}
+
+// SecurePeers sets the token sent to peers and how their certificates are verified. Call it
+// before any request is made.
+func (m *Manager) SecurePeers(token string, tlsCfg *tls.Config) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.TLSClientConfig = tlsCfg
+	m.transport.base = base
+	m.transport.token = token
+}
+
+// SetFailureThreshold sets how many probes in a row must fail before a peer is removed from the
+// hash ring. One success brings it back. Call it before Start.
+func (m *Manager) SetFailureThreshold(n int) {
+	m.failureThreshold = max(n, 1)
+}
+
+// PeerClient returns a client for calling peers.
+func (m *Manager) PeerClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: m.transport,
+		// Following a redirect would hand the token to another host.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // Self returns this node's NodeInfo.
@@ -147,7 +192,9 @@ func (m *Manager) Close() {
 	m.wg.Wait()
 }
 
-// ProbePeers checks GET /internal/v1/health on each peer and updates the hash ring on changes.
+// ProbePeers checks GET /internal/v1/health on each peer and updates the hash ring on changes. A
+// peer leaves the ring only after several failures in a row, because each change of the ring splits
+// the traces in progress.
 func (m *Manager) ProbePeers(ctx context.Context) {
 	m.mu.RLock()
 	snapshot := make([]NodeInfo, 0, len(m.peers))
@@ -197,12 +244,16 @@ func (m *Manager) ProbePeers(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		if ps.info.Healthy != res.healthy {
-			ps.info.Healthy = res.healthy
-			changed = true
-		}
 		if res.healthy {
+			ps.failures = 0
 			ps.lastSeen = res.seen
+		} else {
+			ps.failures++
+		}
+		healthy := res.healthy || (ps.info.Healthy && ps.failures < m.failureThreshold)
+		if ps.info.Healthy != healthy {
+			ps.info.Healthy = healthy
+			changed = true
 		}
 	}
 	m.mu.Unlock()

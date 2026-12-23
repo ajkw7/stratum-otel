@@ -2,17 +2,27 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/stratum-otel/collector/internal/auth"
 	"github.com/stratum-otel/collector/internal/cluster"
 	"github.com/stratum-otel/collector/internal/config"
 	"github.com/stratum-otel/collector/internal/demo"
+	"github.com/stratum-otel/collector/internal/ingest"
 	"github.com/stratum-otel/collector/internal/model"
 	"github.com/stratum-otel/collector/internal/query"
 	"github.com/stratum-otel/collector/internal/sampler"
@@ -30,7 +40,26 @@ type Server struct {
 	fedQuery   *query.FederatedEngine
 	server     *http.Server
 	listener   net.Listener
+
+	token       string
+	tlsConfig   *tls.Config
+	corsOrigins []string
+	crossOrigin *http.CrossOriginProtection
+
+	allowedHosts    map[string]bool // lower case, without port
+	hostLoggedAt    atomic.Int64    // Unix seconds
+	memory          *ingest.MemoryLimiter
+	policyMu        sync.Mutex // held while a policy change is saved and applied
+	policies        sampler.SharedPolicies
+	policySync      policySync
+	savedPolicyPath string
+	wal             *ingest.WAL // may be nil
 }
+
+const (
+	maxPolicyBytes  = 1 << 20
+	hostLogInterval = 10 // seconds
+)
 
 // NewServer constructs the HTTP API & UI Server.
 func NewServer(
@@ -41,14 +70,71 @@ func NewServer(
 	router *cluster.SpanRouter,
 	fedQuery *query.FederatedEngine,
 ) *Server {
-	return &Server{
+	s := &Server{
 		nodeID:     nodeID,
 		store:      store,
 		sampler:    samplerEng,
 		clusterMgr: clusterMgr,
 		router:     router,
 		fedQuery:   fedQuery,
+
+		crossOrigin:  http.NewCrossOriginProtection(),
+		allowedHosts: map[string]bool{"localhost": true},
+		policySync:   newPolicySync(clusterMgr),
 	}
+	// Peers reach this node under its advertised name.
+	if u, err := url.Parse(clusterMgr.Self().HTTPAddr); err == nil {
+		s.AllowHosts(u.Host)
+	}
+	return s
+}
+
+// Secure requires token from clients when it is non-empty, serves TLS when tlsCfg is non-nil, and
+// lets pages from corsOrigins call the API. Call it before Start.
+func (s *Server) Secure(token string, tlsCfg *tls.Config, corsOrigins []string) error {
+	s.token = token
+	s.tlsConfig = tlsCfg
+	for _, origin := range corsOrigins {
+		if err := s.crossOrigin.AddTrustedOrigin(origin); err != nil {
+			return fmt.Errorf("cors origin: %w", err)
+		}
+	}
+	s.corsOrigins = corsOrigins
+	return nil
+}
+
+// AllowHosts adds names under which the server may be reached when no token is set. localhost, IP
+// addresses, the advertised URL's name and the listen address are always allowed. Call it before
+// Start.
+func (s *Server) AllowHosts(hosts ...string) {
+	for _, h := range hosts {
+		if h = hostName(h); h != "" {
+			s.allowedHosts[h] = true
+		}
+	}
+}
+
+// LimitMemory makes the server refuse spans forwarded by peers while limiter is full. The peer then
+// keeps them. Call it before Start.
+func (s *Server) LimitMemory(limiter *ingest.MemoryLimiter) {
+	s.memory = limiter
+}
+
+// SetWAL makes the server log the spans forwarded by peers. Call it before Start.
+func (s *Server) SetWAL(wal *ingest.WAL) {
+	s.wal = wal
+}
+
+// SavePoliciesTo keeps sampling-policy changes in the file at path, and reads those it has already.
+// They must be in use by the sampler. Call it before Start.
+func (s *Server) SavePoliciesTo(path string) error {
+	s.savedPolicyPath = path
+	saved, err := sampler.LoadSharedPolicies(path)
+	if err != nil {
+		return err
+	}
+	s.policies = saved
+	return nil
 }
 
 // Handler builds the HTTP router with CORS and embedded static assets.
@@ -61,6 +147,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/services", s.handleServices)
 	mux.HandleFunc("/api/v1/metrics/names", s.handleMetricNames)
 	mux.HandleFunc("/api/v1/metrics/query", s.handleMetricQuery)
+	mux.HandleFunc("/api/v1/logs", s.handleLogs)
+	mux.HandleFunc("/api/v1/export/logs.arrow", s.handleExportLogsArrow)
 	mux.HandleFunc("/api/v1/cluster/status", s.handleClusterStatus)
 	mux.HandleFunc("/api/v1/sampler/stats", s.handleSamplerStats)
 	mux.HandleFunc("/api/v1/sampler/policies", s.handleSamplerPolicies)
@@ -72,8 +160,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/demo/generate", s.handleDemoGenerate)
 
 	// Internal peer-to-peer endpoints
-	mux.HandleFunc("/internal/v1/health", s.handleHealth)
 	mux.HandleFunc("/internal/v1/forward/traces", s.handleForwardTraces)
+
+	mux.HandleFunc(policySyncPath, s.handlePolicySync)
 
 	// Embedded Query UI
 	staticFS, err := web.StaticFS()
@@ -81,7 +170,11 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/", http.FileServer(http.FS(staticFS)))
 	}
 
-	return withCORS(mux)
+	// Health stays open so that probes need no token.
+	root := http.NewServeMux()
+	root.HandleFunc("/internal/v1/health", s.handleHealth)
+	root.Handle("/", s.checkHost(auth.RequireToken(s.token, mux)))
+	return s.withCORS(s.crossOrigin.Handler(root))
 }
 
 // Start binds addr and begins serving HTTP requests asynchronously.
@@ -91,8 +184,13 @@ func (s *Server) Start(addr string) error {
 		return fmt.Errorf("listen http api %s: %w", addr, err)
 	}
 	s.listener = ln
-	s.server = &http.Server{Handler: s.Handler()}
+	s.AllowHosts(addr)
+	s.server = &http.Server{Handler: s.Handler(), TLSConfig: s.tlsConfig}
 	go func() {
+		if s.tlsConfig != nil {
+			_ = s.server.ServeTLS(ln, "", "")
+			return
+		}
 		_ = s.server.Serve(ln)
 	}()
 	return nil
@@ -108,6 +206,7 @@ func (s *Server) Addr() string {
 
 // Stop gracefully shuts down the HTTP server.
 func (s *Server) Stop(ctx context.Context) error {
+	s.policySync.stop()
 	if s.server == nil {
 		return nil
 	}
@@ -128,13 +227,29 @@ func (s *Server) handleForwardTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+	reserved, err := s.memory.Reserve(min(max(r.ContentLength, 0), cluster.MaxForwardBytes))
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	defer reserved.Release()
 	var spans []model.Span
-	if err := json.NewDecoder(r.Body).Decode(&spans); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, cluster.MaxForwardBytes)).Decode(&spans); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "forwarded batch is too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode forwarded spans: %v", err))
+		return
+	}
+	if err := reserved.Resize(model.ApproxBytes(spans)); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	if len(spans) > 0 {
 		s.clusterMgr.RecordReceivedForwarded(uint64(len(spans)))
+		s.wal.LogSpans(spans)
 		// Deliver directly to local tail-sampler to guarantee no forwarding loops.
 		s.sampler.Ingest(spans)
 	}
@@ -237,6 +352,7 @@ func (s *Server) handleMetricQuery(w http.ResponseWriter, r *http.Request) {
 		StepSeconds: parseInt64(q.Get("step")),
 		Aggregation: strings.TrimSpace(q.Get("agg")),
 		GroupBy:     strings.TrimSpace(q.Get("group_by")),
+		Partials:    strings.EqualFold(q.Get("partials"), "true"),
 	}
 	localOnly := strings.EqualFold(q.Get("local_only"), "true")
 	res, err := s.fedQuery.QueryMetrics(r.Context(), mq, q, localOnly)
@@ -261,17 +377,32 @@ func (s *Server) handleSamplerPolicies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
-	cur := s.sampler.Stats().Config
-	if err := json.NewDecoder(r.Body).Decode(&cur); err != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPolicyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("read policies: %v", err))
+		return
+	}
+	change, err := sampler.ParsePolicyChange(body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode policies: %v", err))
 		return
 	}
-	s.sampler.UpdatePolicies(cur)
+
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if status, err := s.applyPolicies(s.policies.Change(change, s.nodeID), change); err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	s.policySync.request()
 	writeJSON(w, http.StatusOK, s.sampler.Stats())
 }
 
 func (s *Server) handleStorageStats(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.Stats())
+	writeJSON(w, http.StatusOK, struct {
+		storage.StorageStats
+		WAL *ingest.WALStats `json:"wal,omitempty"`
+	}{s.store.Stats(), s.wal.Stats()})
 }
 
 func (s *Server) handleStorageFlush(w http.ResponseWriter, r *http.Request) {
@@ -281,15 +412,16 @@ func (s *Server) handleStorageFlush(w http.ResponseWriter, r *http.Request) {
 	}
 	// Evaluate all currently buffered traces first so they can be flushed to Parquet immediately.
 	s.sampler.FlushAll()
-	trRows, mRows, err := s.store.FlushNow()
+	rows, err := s.store.Flush()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "flushed",
-		"flushed_trace_rows":  trRows,
-		"flushed_metric_rows": mRows,
+		"flushed_trace_rows":  rows.Spans,
+		"flushed_metric_rows": rows.Metrics,
+		"flushed_log_rows":    rows.Logs,
 		"storage":             s.store.Stats(),
 	})
 }
@@ -326,11 +458,12 @@ func (s *Server) handleExportMetricsArrow(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleExportParquet(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("file")
-	absPath, err := s.store.SegmentPath(rel)
+	absPath, release, err := s.store.AcquireSegment(rel)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	defer release()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepathBase(rel)))
 	http.ServeFile(w, r, absPath)
@@ -379,9 +512,47 @@ func (s *Server) handleDemoGenerate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func withCORS(next http.Handler) http.Handler {
+// checkHost refuses requests for unknown host names when no token is set. Otherwise a website could
+// point its own name at this server's address (DNS rebinding) and use the API as if it were the
+// UI. That needs a name, so IP addresses are safe.
+func (s *Server) checkHost(next http.Handler) http.Handler {
+	if s.token != "" {
+		return next
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		host := hostName(r.Host)
+		if s.allowedHosts[host] || net.ParseIP(host) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		now, last := time.Now().Unix(), s.hostLoggedAt.Load()
+		if now-last >= hostLogInterval && s.hostLoggedAt.CompareAndSwap(last, now) {
+			log.Printf("api: refused a request for unknown host %q; add it to --allowed-hosts if it is this server", r.Host)
+		}
+		writeError(w, http.StatusForbidden, "unknown host name: use localhost or an IP address, start the collector with --allowed-hosts, or set an auth token")
+	})
+}
+
+// hostName returns the lower-case name or IP address of a host with or without a port.
+func hostName(hostport string) string {
+	host := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// withCORS lets pages from the configured origins read responses. Others get no CORS headers.
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+		origin := r.Header.Get("Origin")
+		if origin == "" || !slices.Contains(s.corsOrigins, origin) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {

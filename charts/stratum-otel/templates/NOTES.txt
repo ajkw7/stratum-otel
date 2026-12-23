@@ -1,0 +1,10 @@
+{{- $name := include "stratum.fullname" . -}}
+Send OTLP to {{ $name }}.{{ .Release.Namespace }}.svc, port 4317 (gRPC) or 4318 (HTTP){{ if not .Values.auth.allowUnauthenticated }}, with the header
+"Authorization: Bearer <token>"{{ end }}.
+
+UI: kubectl -n {{ .Release.Namespace }} port-forward service/{{ $name }} 8080
+    then open http://127.0.0.1:8080{{ if not .Values.auth.allowUnauthenticated }} (any user name, the token as password){{ end }}
+{{- if .Values.auth.allowUnauthenticated }}
+
+WARNING: there is no token. Whoever reaches the Service can write, read and export all telemetry.
+{{- end }}

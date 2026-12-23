@@ -1,0 +1,138 @@
+{{- $name := include "stratum.fullname" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "stratum.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}-headless
+  replicas: {{ int .Values.replicaCount }}
+  # Applies to the first start and to scaling. Updates still replace one node after the other.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "stratum.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "stratum.selectorLabels" . | nindent 8 }}
+      {{- if .Values.auth.token }}
+      annotations:
+        # Restarts the nodes when the token changes.
+        checksum/token: {{ .Values.auth.token | sha256sum }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Time to write what is in memory to the volume.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "stratum.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: collector
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if not .Values.auth.allowUnauthenticated }}
+            - name: STRATUM_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default $name }}
+                  key: token
+            {{- end }}
+          args:
+            - --node-id=$(POD_NAME)
+            - --self-url=http://$(POD_NAME).{{ $name }}-headless.{{ .Release.Namespace }}.svc:8080
+            - --peers={{ include "stratum.peers" . }}
+            - --otlp-grpc=0.0.0.0:4317
+            - --otlp-http=0.0.0.0:4318
+            - --http-addr=0.0.0.0:8080
+            - --data-dir=/data
+            - --memory-limit-mib={{ int .Values.memoryLimitMiB }}
+            {{- if .Values.auth.allowUnauthenticated }}
+            - --allow-unauthenticated
+            - --allowed-hosts={{ $name }},{{ $name }}.{{ .Release.Namespace }},{{ $name }}.{{ .Release.Namespace }}.svc
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: http
+              containerPort: 8080
+          # The health route needs no token. It answers once the write-ahead log has been read back.
+          startupProbe:
+            httpGet:
+              path: /internal/v1/health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 150
+          livenessProbe:
+            httpGet:
+              path: /internal/v1/health
+              port: http
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /internal/v1/health
+              port: http
+            periodSeconds: 5
+          lifecycle:
+            preStop:
+              # Until clients no longer get this node's address.
+              sleep:
+                seconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

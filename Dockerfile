@@ -13,3 +13,5 @@ COPY --from=builder /out/loadgen /usr/local/bin/loadgen
 VOLUME ["/data"]
 EXPOSE 4317 4318 8080
 ENTRYPOINT ["/usr/local/bin/collector"]
+# Needs STRATUM_AUTH_TOKEN, or --allow-unauthenticated added to these arguments.
+CMD ["--otlp-grpc=0.0.0.0:4317", "--otlp-http=0.0.0.0:4318", "--http-addr=0.0.0.0:8080", "--data-dir=/data"]

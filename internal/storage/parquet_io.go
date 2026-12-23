@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -19,12 +21,17 @@ import (
 	"github.com/stratum-otel/collector/internal/model"
 )
 
+// tmpSuffix marks files that are not written completely.
+const tmpSuffix = ".tmp"
+
 // WriteParquet atomically writes an Arrow RecordBatch to a Parquet file and returns the file size.
-func WriteParquet(path string, rec arrow.RecordBatch, compression string) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+// The file has reached the disk, not only the operating system's cache, when it returns. metadata is
+// stored in the file's footer.
+func WriteParquet(path string, rec arrow.RecordBatch, compression string, metadata map[string]string) (int64, error) {
+	if err := mkdirAllSynced(filepath.Dir(path)); err != nil {
 		return 0, fmt.Errorf("mkdir parquet dir: %w", err)
 	}
-	tmpPath := path + ".tmp"
+	tmpPath := path + tmpSuffix
 	f, err := os.Create(tmpPath)
 	if err != nil {
 		return 0, fmt.Errorf("create temp parquet file: %w", err)
@@ -40,7 +47,8 @@ func WriteParquet(path string, rec arrow.RecordBatch, compression string) (int64
 	props := parquet.NewWriterProperties(parquet.WithCompression(codec))
 	arrowProps := pqarrow.DefaultWriterProps()
 
-	writer, err := pqarrow.NewFileWriter(rec.Schema(), f, props, arrowProps)
+	// The writer would close f, which has to be synced first, so it only gets to see an io.Writer.
+	writer, err := pqarrow.NewFileWriter(rec.Schema(), struct{ io.Writer }{f}, props, arrowProps)
 	if err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -54,57 +62,94 @@ func WriteParquet(path string, rec arrow.RecordBatch, compression string) (int64
 		return 0, fmt.Errorf("write parquet record: %w", err)
 	}
 
+	for key, value := range metadata {
+		if err := writer.AppendKeyValueMetadata(key, value); err != nil {
+			_ = writer.Close()
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return 0, fmt.Errorf("write parquet metadata: %w", err)
+		}
+	}
 	if err := writer.Close(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
 		return 0, fmt.Errorf("close parquet writer: %w", err)
 	}
-	// pqarrow.FileWriter.Close() closes the underlying file handle.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("sync parquet file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("close parquet file: %w", err)
+	}
 
+	// The rename comes last: an error after it would make the caller write the same rows again.
+	info, err := os.Stat(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("stat parquet file: %w", err)
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, fmt.Errorf("rename parquet file: %w", err)
 	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
+	SyncDir(filepath.Dir(path))
 	return info.Size(), nil
 }
 
-// ReadParquetSpans reads spans from a Parquet segment file, releasing all Arrow allocations before return.
-func ReadParquetSpans(path string, alloc memory.Allocator) ([]model.Span, error) {
-	pf, err := file.OpenParquetFile(path, false)
-	if err != nil {
-		return nil, err
+// mkdirAllSynced is os.MkdirAll that also makes the new directories survive a power failure.
+func mkdirAllSynced(dir string) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
 	}
-	defer pf.Close()
-
-	fr, err := pqarrow.NewFileReader(pf, pqarrow.ArrowReadProperties{}, alloc)
-	if err != nil {
-		return nil, err
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := mkdirAllSynced(parent); err != nil {
+			return err
+		}
 	}
-
-	tbl, err := fr.ReadTable(context.Background())
-	if err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-	defer tbl.Release()
-
-	tr := array.NewTableReader(tbl, 1024)
-	defer tr.Release()
-
-	var spans []model.Span
-	for tr.Next() {
-		rec := tr.RecordBatch()
-		spans = append(spans, RecordToSpans(rec)...)
-	}
-	return spans, nil
+	SyncDir(parent)
+	return nil
 }
 
-// ReadParquetMetrics reads metric points from a Parquet segment file, releasing all Arrow allocations before return.
+// SyncDir makes changes to the entries of dir survive a power failure. It only logs errors, because
+// some file systems cannot do this and the data itself is written. Windows has no such call.
+func SyncDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	d, err := os.Open(dir)
+	if err == nil {
+		err = d.Sync()
+		_ = d.Close()
+	}
+	if err != nil {
+		log.Printf("storage: new files in %s could be lost in a power failure: %v", dir, err)
+	}
+}
+
+// ReadParquetSpans reads spans from a Parquet segment file.
+func ReadParquetSpans(path string, alloc memory.Allocator) ([]model.Span, error) {
+	return readParquet(path, alloc, RecordToSpans)
+}
+
+// ReadParquetMetrics reads metric points from a Parquet segment file.
 func ReadParquetMetrics(path string, alloc memory.Allocator) ([]model.MetricPoint, error) {
+	return readParquet(path, alloc, RecordToMetrics)
+}
+
+// ReadParquetLogs reads log records from a Parquet segment file.
+func ReadParquetLogs(path string, alloc memory.Allocator) ([]model.LogRecord, error) {
+	return readParquet(path, alloc, RecordToLogs)
+}
+
+// readParquet decodes the rows of a Parquet file, releasing all Arrow allocations before return.
+func readParquet[T any](path string, alloc memory.Allocator, decode func(arrow.RecordBatch) []T) ([]T, error) {
 	pf, err := file.OpenParquetFile(path, false)
 	if err != nil {
 		return nil, err
@@ -125,12 +170,11 @@ func ReadParquetMetrics(path string, alloc memory.Allocator) ([]model.MetricPoin
 	tr := array.NewTableReader(tbl, 1024)
 	defer tr.Release()
 
-	var points []model.MetricPoint
+	var rows []T
 	for tr.Next() {
-		rec := tr.RecordBatch()
-		points = append(points, RecordToMetrics(rec)...)
+		rows = append(rows, decode(tr.RecordBatch())...)
 	}
-	return points, nil
+	return rows, nil
 }
 
 // WriteArrowIPC streams Arrow RecordBatches in IPC binary stream format to w.

@@ -28,7 +28,7 @@ func NewPolicySet(cfg config.SamplerConfig) *PolicySet {
 		lastRefill: time.Now(),
 	}
 	if cfg.RateLimitPerSec > 0 {
-		ps.tokens = cfg.RateLimitPerSec
+		ps.tokens = ps.maxTokens()
 	}
 	return ps
 }
@@ -101,13 +101,19 @@ func (p *PolicySet) Evaluate(spans []model.Span) (keep bool, policyName string) 
 	return true, matchedPolicy
 }
 
+// maxTokens is how many traces may be kept at once. A trace costs a whole token, so with less than
+// one a limit below 1 per second would never keep any.
+func (p *PolicySet) maxTokens() float64 {
+	return math.Max(1, p.cfg.RateLimitPerSec)
+}
+
 func (p *PolicySet) allowRateLimit(now time.Time) bool {
 	p.rlMu.Lock()
 	defer p.rlMu.Unlock()
 
 	elapsed := now.Sub(p.lastRefill).Seconds()
 	if elapsed > 0 {
-		p.tokens = math.Min(p.cfg.RateLimitPerSec, p.tokens+elapsed*p.cfg.RateLimitPerSec)
+		p.tokens = math.Min(p.maxTokens(), p.tokens+elapsed*p.cfg.RateLimitPerSec)
 		p.lastRefill = now
 	}
 	if p.tokens >= 1.0 {

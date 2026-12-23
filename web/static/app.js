@@ -297,6 +297,12 @@
           </div>`).join('');
     }
 
+    let linksHtml = '';
+    if (sp.links && sp.links.length) {
+      linksHtml = `<div class="subhead">Links (${sp.links.length})</div>` +
+        sp.links.map((l) => renderKvTable(`Trace ${l.trace_id}, span ${l.span_id}`, l.attributes)).join('');
+    }
+
     insp.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
         <div><strong>${esc(sp.service_name)}</strong> — <span class="mono">${esc(sp.name)}</span></div>
@@ -307,7 +313,34 @@
         ${renderKvTable('Resource Attributes', sp.resource_attrs)}
       </div>
       ${eventsHtml}
+      ${linksHtml}
     `;
+  }
+
+  async function loadLogs() {
+    const params = new URLSearchParams(timeRangeBounds());
+    const fields = { service: 'logService', min_severity: 'logSeverity', q: 'logText', trace_id: 'logTraceID' };
+    for (const [key, id] of Object.entries(fields)) {
+      const val = document.getElementById(id).value.trim();
+      if (val) params.set(key, val);
+    }
+    const res = await apiGet(`/api/v1/logs?${params.toString()}`);
+    const logs = res.logs || [];
+    document.getElementById('logListMeta').textContent = `${logs.length} newest records`;
+    document.getElementById('logsTableBody').innerHTML = logs.length
+      ? logs.map((r) => {
+        const cls = r.severity_number >= 17 ? 'badge-err' : r.severity_number >= 13 ? 'badge-warn' : '';
+        const attrs = Object.entries(r.attributes || {}).map(([k, v]) => `${k}=${v}`).join(' ');
+        return `
+        <tr>
+          <td class="mono">${fmtTime(r.timestamp_unix_nano)}</td>
+          <td><span class="badge ${cls}">${esc(r.severity_text || r.severity_number || '—')}</span></td>
+          <td>${esc(r.service_name)}</td>
+          <td class="mono">${esc(r.body || r.event_name)}<div class="muted">${esc(attrs)}</div></td>
+          <td class="mono">${esc(r.trace_id)}</td>
+        </tr>`;
+      }).join('')
+      : '<tr><td colspan="5" class="empty-state">No log records in the selected time range.</td></tr>';
   }
 
   async function loadMetricNames() {
@@ -579,6 +612,7 @@
     try {
       if (state.activeTab === 'traces') await loadTraces();
       else if (state.activeTab === 'metrics') await loadMetricQuery();
+      else if (state.activeTab === 'logs') await loadLogs();
       else if (state.activeTab === 'services') await loadServices();
       else if (state.activeTab === 'cluster') await loadClusterAndStorage();
     } catch (err) {
@@ -608,6 +642,11 @@
     document.getElementById('metricFilterForm').addEventListener('submit', (e) => {
       e.preventDefault();
       loadMetricQuery().catch((err) => showToast(err.message, true));
+    });
+
+    document.getElementById('logFilterForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      loadLogs().catch((err) => showToast(err.message, true));
     });
 
     document.getElementById('policyForm').addEventListener('submit', async (e) => {

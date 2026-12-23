@@ -13,6 +13,10 @@ import (
 // ForwardHeader prevents infinite forwarding loops between cluster peers.
 const ForwardHeader = "X-Stratum-Forwarded"
 
+// MaxForwardBytes is the largest forwarded batch a node accepts. Senders split batches to stay
+// under half of it.
+const MaxForwardBytes = 64 << 20
+
 // SpanSink consumes spans assigned to the local node (typically sampler.Engine.Ingest).
 type SpanSink func(spans []model.Span)
 
@@ -26,11 +30,9 @@ type SpanRouter struct {
 // NewSpanRouter creates a SpanRouter backed by the given cluster Manager and local SpanSink.
 func NewSpanRouter(manager *Manager, localSink SpanSink) *SpanRouter {
 	return &SpanRouter{
-		manager:   manager,
-		localSink: localSink,
-		httpClient: &http.Client{
-			Timeout: 3 * time.Second,
-		},
+		manager:    manager,
+		localSink:  localSink,
+		httpClient: manager.PeerClient(3 * time.Second),
 	}
 }
 
@@ -65,22 +67,33 @@ func (r *SpanRouter) Route(ctx context.Context, spans []model.Span) {
 	}
 
 	for _, batch := range remoteBatches {
-		if err := r.forwardBatch(ctx, batch.addr, batch.spans); err != nil {
-			r.manager.RecordForwardError()
-			// Fall back to local ingestion so spans are not silently dropped on transient peer issues.
-			r.manager.RecordLocalSpans(uint64(len(batch.spans)))
-			r.localSink(batch.spans)
-			continue
-		}
-		r.manager.RecordForwardedSpans(uint64(len(batch.spans)))
+		r.forwardOrKeep(ctx, batch.addr, batch.spans, MaxForwardBytes/2)
 	}
 }
 
-func (r *SpanRouter) forwardBatch(ctx context.Context, peerAddr string, spans []model.Span) error {
+// forwardOrKeep sends spans to a peer in requests of at most maxBytes, unless a single span is
+// larger than that.
+func (r *SpanRouter) forwardOrKeep(ctx context.Context, peerAddr string, spans []model.Span, maxBytes int) {
 	payload, err := json.Marshal(spans)
-	if err != nil {
-		return err
+	if err == nil && len(payload) > maxBytes && len(spans) > 1 {
+		r.forwardOrKeep(ctx, peerAddr, spans[:len(spans)/2], maxBytes)
+		r.forwardOrKeep(ctx, peerAddr, spans[len(spans)/2:], maxBytes)
+		return
 	}
+	if err == nil {
+		err = r.forwardBatch(ctx, peerAddr, payload)
+	}
+	if err != nil {
+		r.manager.RecordForwardError()
+		// Fall back to local ingestion so spans are not silently dropped on transient peer issues.
+		r.manager.RecordLocalSpans(uint64(len(spans)))
+		r.localSink(spans)
+		return
+	}
+	r.manager.RecordForwardedSpans(uint64(len(spans)))
+}
+
+func (r *SpanRouter) forwardBatch(ctx context.Context, peerAddr string, payload []byte) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
