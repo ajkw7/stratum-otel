@@ -38,24 +38,27 @@ type MetricFilter struct {
 
 // StorageStats summarizes Arrow buffer state and persisted Parquet segments.
 type StorageStats struct {
-	DataDir            string        `json:"data_dir"`
-	Compression        string        `json:"compression"`
-	TraceRowsBuffered  int           `json:"trace_rows_buffered"`
-	MetricRowsBuffered int           `json:"metric_rows_buffered"`
-	TraceRowsDisk      int64         `json:"trace_rows_disk"`
-	MetricRowsDisk     int64         `json:"metric_rows_disk"`
-	TotalDiskBytes     int64         `json:"total_disk_bytes"`
-	SegmentCount       int           `json:"segment_count"`
-	Segments           []SegmentMeta `json:"segments"`
-	FlushErrors        uint64        `json:"flush_errors"`
-	TraceRowsDropped   uint64        `json:"trace_rows_dropped"`
-	MetricRowsDropped  uint64        `json:"metric_rows_dropped"`
-	LogRowsBuffered    int           `json:"log_rows_buffered"`
-	LogRowsDisk        int64         `json:"log_rows_disk"`
-	LogRowsDropped     uint64        `json:"log_rows_dropped"`
-	RetentionSeconds   int64         `json:"retention_seconds"` // 0 keeps everything
-	SegmentsExpired    uint64        `json:"segments_expired"`
-	SegmentsCompacted  uint64        `json:"segments_compacted"`
+	DataDir             string        `json:"data_dir"`
+	Compression         string        `json:"compression"`
+	TraceRowsBuffered   int           `json:"trace_rows_buffered"`
+	MetricRowsBuffered  int           `json:"metric_rows_buffered"`
+	TraceRowsDisk       int64         `json:"trace_rows_disk"`
+	MetricRowsDisk      int64         `json:"metric_rows_disk"`
+	TotalDiskBytes      int64         `json:"total_disk_bytes"`
+	SegmentCount        int           `json:"segment_count"`
+	Segments            []SegmentMeta `json:"segments"`
+	FlushErrors         uint64        `json:"flush_errors"`
+	TraceRowsDropped    uint64        `json:"trace_rows_dropped"`
+	MetricRowsDropped   uint64        `json:"metric_rows_dropped"`
+	LogRowsBuffered     int           `json:"log_rows_buffered"`
+	LogRowsDisk         int64         `json:"log_rows_disk"`
+	LogRowsDropped      uint64        `json:"log_rows_dropped"`
+	ProfileRowsBuffered int           `json:"profile_rows_buffered"`
+	ProfileRowsDisk     int64         `json:"profile_rows_disk"`
+	ProfileRowsDropped  uint64        `json:"profile_rows_dropped"`
+	RetentionSeconds    int64         `json:"retention_seconds"` // 0 keeps everything
+	SegmentsExpired     uint64        `json:"segments_expired"`
+	SegmentsCompacted   uint64        `json:"segments_compacted"`
 }
 
 const (
@@ -88,11 +91,12 @@ type Store struct {
 	lock    io.Closer
 	wal     WriteAheadLog
 
-	mu      sync.RWMutex
-	spans   buffer[model.Span]
-	metrics buffer[model.MetricPoint]
-	logs    buffer[model.LogRecord]
-	retryAt time.Time // no size-triggered flush before this time
+	mu       sync.RWMutex
+	spans    buffer[model.Span]
+	metrics  buffer[model.MetricPoint]
+	logs     buffer[model.LogRecord]
+	profiles buffer[model.ProfileSample]
+	retryAt  time.Time // no size-triggered flush before this time
 
 	bufferedBytes atomic.Int64 // of the rows in the buffers and those being written
 	flushErrors   atomic.Uint64
@@ -142,6 +146,7 @@ func NewStore(dataDir string, cfg config.StorageConfig) (*Store, error) {
 	s.spans = buffer[model.Span]{table: spanTable, store: s}
 	s.metrics = buffer[model.MetricPoint]{table: metricTable, store: s}
 	s.logs = buffer[model.LogRecord]{table: logTable, store: s}
+	s.profiles = buffer[model.ProfileSample]{table: profileTable, store: s}
 
 	if err := s.catalog.load(s.loadSegment); err != nil {
 		_ = lock.Close()
@@ -220,15 +225,16 @@ func (s *Store) FlushNow() (flushedTraces int, flushedMetrics int, err error) {
 }
 
 // FlushedRows counts the rows written by Flush.
-type FlushedRows struct{ Spans, Metrics, Logs int }
+type FlushedRows struct{ Spans, Metrics, Logs, Profiles int }
 
 // Flush persists all currently buffered rows to Parquet segments.
 func (s *Store) Flush() (FlushedRows, error) {
 	var n FlushedRows
-	var errs [3]error
+	var errs [4]error
 	n.Spans, errs[0] = s.spans.flush()
 	n.Metrics, errs[1] = s.metrics.flush()
 	n.Logs, errs[2] = s.logs.flush()
+	n.Profiles, errs[3] = s.profiles.flush()
 	return n, errors.Join(errs[:]...)
 }
 
@@ -304,27 +310,32 @@ func (s *Store) AcquireSegment(relPath string) (path string, release func(), err
 
 // Stats returns current Arrow buffer counts and Parquet segment metadata.
 func (s *Store) Stats() StorageStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	segs := s.catalog.List()
 	diskBytes, rows := s.catalog.Totals()
 	return StorageStats{
-		DataDir:            s.dataDir,
-		Compression:        s.cfg.Compression,
-		TraceRowsBuffered:  s.spans.len(),
-		MetricRowsBuffered: s.metrics.len(),
-		TraceRowsDisk:      rows["traces"],
-		MetricRowsDisk:     rows["metrics"],
-		TotalDiskBytes:     diskBytes,
-		SegmentCount:       len(segs),
-		Segments:           segs,
-		FlushErrors:        s.flushErrors.Load(),
-		TraceRowsDropped:   s.spans.dropped.Load(),
-		MetricRowsDropped:  s.metrics.dropped.Load(),
-		LogRowsBuffered:    s.logs.len(),
-		LogRowsDisk:        rows["logs"],
-		LogRowsDropped:     s.logs.dropped.Load(),
-		RetentionSeconds:   int64(s.cfg.Retention / time.Second),
-		SegmentsExpired:    s.segmentsExpired.Load(),
-		SegmentsCompacted:  s.segmentsCompacted.Load(),
+		DataDir:             s.dataDir,
+		Compression:         s.cfg.Compression,
+		TraceRowsBuffered:   s.spans.len(),
+		MetricRowsBuffered:  s.metrics.len(),
+		TraceRowsDisk:       rows["traces"],
+		MetricRowsDisk:      rows["metrics"],
+		TotalDiskBytes:      diskBytes,
+		SegmentCount:        len(segs),
+		Segments:            segs,
+		FlushErrors:         s.flushErrors.Load(),
+		TraceRowsDropped:    s.spans.dropped.Load(),
+		MetricRowsDropped:   s.metrics.dropped.Load(),
+		LogRowsBuffered:     s.logs.len(),
+		LogRowsDisk:         rows["logs"],
+		LogRowsDropped:      s.logs.dropped.Load(),
+		ProfileRowsBuffered: s.profiles.len(),
+		ProfileRowsDisk:     rows["profiles"],
+		ProfileRowsDropped:  s.profiles.dropped.Load(),
+		RetentionSeconds:    int64(s.cfg.Retention / time.Second),
+		SegmentsExpired:     s.segmentsExpired.Load(),
+		SegmentsCompacted:   s.segmentsCompacted.Load(),
 	}
 }
 
@@ -334,6 +345,8 @@ func (s *Store) loadSegment(kind, path string) (*segment, error) {
 		return loadSegment(s, spanTable, path)
 	case logTable.kind:
 		return loadSegment(s, logTable, path)
+	case profileTable.kind:
+		return loadSegment(s, profileTable, path)
 	default:
 		return loadSegment(s, metricTable, path)
 	}

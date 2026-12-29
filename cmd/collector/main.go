@@ -267,6 +267,11 @@ func main() {
 		store.AppendLogs(records)
 	}
 
+	onProfiles := func(ctx context.Context, samples []model.ProfileSample) {
+		wal.LogProfiles(samples)
+		store.AppendProfiles(samples)
+	}
+
 	memory := ingest.NewMemoryLimiter(memoryLimit, func() int64 {
 		return samplerEng.BufferedBytes() + store.BufferedBytes()
 	})
@@ -283,6 +288,7 @@ func main() {
 	otlpHTTPSrv.Secure(cfg.AuthToken, serverTLS)
 	otlpHTTPSrv.LimitMemory(memory)
 	otlpHTTPSrv.AcceptLogs(onLogs)
+	otlpHTTPSrv.AcceptProfiles(onProfiles)
 	if err := otlpHTTPSrv.Start(cfg.OTLPHTTPAddr); err != nil {
 		log.Fatalf("start otlp http: %v", err)
 	}
@@ -311,6 +317,7 @@ func main() {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	<-sigCtx.Done()
+	stop() // a second signal ends the process at once
 
 	log.Printf("shutting down node=%s ...", cfg.NodeID)
 	grpcSrv.Stop()

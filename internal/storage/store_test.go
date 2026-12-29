@@ -221,3 +221,48 @@ func TestBufferedBytesFollowTheRows(t *testing.T) {
 		t.Errorf("closed: %d bytes, %v", st.BufferedBytes(), err)
 	}
 }
+
+func TestQueriesDuringFlushesSeeEveryRowOnce(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failing=%v", failing), func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := NewStore(dir, config.StorageConfig{FlushInterval: time.Hour, MaxBatchRows: 100000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if failing {
+				defer blockDir(t, filepath.Join(dir, "metrics"))()
+			}
+			const batch, rounds = 2000, 10
+			for round := 1; round <= rounds; round++ {
+				pts := make([]model.MetricPoint, batch)
+				for i := range pts {
+					pts[i] = model.MetricPoint{TimestampUnixNano: 1, Name: "m", Value: float64(i)}
+				}
+				st.AppendMetrics(pts)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _, err := st.FlushNow()
+					if (err != nil) != failing {
+						t.Errorf("flush: %v", err)
+					}
+				}()
+				for running := true; running; {
+					select {
+					case <-done:
+						running = false
+					default:
+					}
+					if got, _ := st.QueryMetrics(MetricFilter{}); len(got) != round*batch {
+						t.Fatalf("round %d: saw %d rows, want %d", round, len(got), round*batch)
+					}
+					if s := st.Stats(); s.MetricRowsDisk+int64(s.MetricRowsBuffered) != int64(round*batch) {
+						t.Fatalf("round %d: %d rows on disk and %d buffered", round, s.MetricRowsDisk, s.MetricRowsBuffered)
+					}
+				}
+			}
+		})
+	}
+}

@@ -13,7 +13,7 @@ import (
 )
 
 // segmentKinds are the kinds of segments, each stored in the directory of that name.
-var segmentKinds = []string{"traces", "metrics", "logs"}
+var segmentKinds = []string{"traces", "metrics", "logs", "profiles"}
 
 // SegmentMeta records summary metadata for a persisted Parquet segment file.
 type SegmentMeta struct {
@@ -34,6 +34,7 @@ type SegmentMeta struct {
 type segment struct {
 	SegmentMeta
 	traces    traceFilter // of its trace IDs; nil if it has none
+	profiles  profileRows // of a segment of profiles
 	replaces  []string    // RelPaths of the files whose rows were compacted into this one
 	noCompact bool        // it could not be read back; used only by the maintenance
 

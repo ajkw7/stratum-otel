@@ -281,7 +281,8 @@ func (e *Engine) ListMetricNames() ([]MetricMetadata, error) {
 	return out, nil
 }
 
-// QueryMetrics buckets and aggregates stored metric points into time series.
+// QueryMetrics buckets and aggregates stored metric points into time series. Points that are NaN or
+// infinite are left out.
 func (e *Engine) QueryMetrics(q MetricQuery) (*MetricQueryResult, error) {
 	if q.StepSeconds <= 0 {
 		q.StepSeconds = 15
@@ -307,6 +308,9 @@ func (e *Engine) QueryMetrics(q MetricQuery) (*MetricQueryResult, error) {
 	buckets := make(map[string]map[int64][]float64)
 
 	for _, p := range points {
+		if !isFinite(p.Value) {
+			continue // JSON has no NaN or infinity
+		}
 		if unit == "" && p.Unit != "" {
 			unit = p.Unit
 		}
@@ -342,7 +346,9 @@ func (e *Engine) QueryMetrics(q MetricQuery) (*MetricQueryResult, error) {
 			if q.Partials {
 				addPartials(&pt, bMap[ts], q.Aggregation)
 			}
-			pts = append(pts, pt)
+			if isFinite(pt.Value) && isFinite(pt.Sum) { // sums can overflow
+				pts = append(pts, pt)
+			}
 		}
 		series = append(series, MetricSeries{Label: l, Points: pts})
 	}
@@ -655,6 +661,10 @@ func aggregate(vals []float64, agg string) float64 {
 		}
 		return s / float64(len(vals))
 	}
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func percentile(sorted []float64, pct float64) float64 {

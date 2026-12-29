@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -306,5 +307,26 @@ func TestPeersTalkOverTLSWithTheToken(t *testing.T) {
 	}
 	if st := send("wrong"); st.ForwardedSpans != 0 || st.ForwardErrors == 0 || st.LocalSpans != 16 {
 		t.Fatalf("with a wrong token spans must stay local: %+v", st)
+	}
+}
+
+func TestMetricQueriesWithNaNAreAnswered(t *testing.T) {
+	s := newTestServer(t, "n1")
+	now := time.Now().UnixNano()
+	s.store.AppendMetrics([]model.MetricPoint{
+		{TimestampUnixNano: now, ServiceName: "a", Name: "m", Value: math.NaN()},
+		{TimestampUnixNano: now, ServiceName: "a", Name: "m", Value: 2},
+	})
+	rec := do(t, s.Handler(), "GET", "/api/v1/metrics/query?name=m&agg=avg&step=60", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"value":2}`) {
+		t.Errorf("got %d %q", rec.Code, rec.Body)
+	}
+}
+
+func TestResponsesThatCannotBeEncodedAreErrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, math.NaN())
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "error") {
+		t.Errorf("got %d %q", rec.Code, rec.Body)
 	}
 }

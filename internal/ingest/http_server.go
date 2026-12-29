@@ -1,8 +1,10 @@
 package ingest
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -28,12 +31,16 @@ import (
 
 const maxOTLPBodyBytes = 32 << 20 // 32 MiB, both as sent and decompressed
 
-// HTTPServer accepts OTLP/HTTP trace, metric and log export requests (protobuf, JSON, optional gzip).
+// ProfileConsumer handles ingested canonical profile samples.
+type ProfileConsumer func(ctx context.Context, samples []model.ProfileSample)
+
+// HTTPServer accepts OTLP/HTTP trace, metric, log and profile export requests (protobuf, JSON, pprof, optional gzip).
 type HTTPServer struct {
 	nodeID         string
 	onTraces       TraceConsumer
 	onMetrics      MetricConsumer
-	onLogs         LogConsumer // nil refuses logs
+	onLogs         LogConsumer     // nil refuses logs
+	onProfiles     ProfileConsumer // nil refuses profiles
 	server         *http.Server
 	listener       net.Listener
 	token          string
@@ -70,13 +77,22 @@ func (h *HTTPServer) AcceptLogs(onLogs LogConsumer) {
 	h.onLogs = onLogs
 }
 
-// Handler returns the HTTP handler exposing POST /v1/traces, /v1/metrics and /v1/logs.
+// AcceptProfiles makes the server offer POST /v1/profiles and POST /ingest/pprof. Call it before Start.
+func (h *HTTPServer) AcceptProfiles(onProfiles ProfileConsumer) {
+	h.onProfiles = onProfiles
+}
+
+// Handler returns the HTTP handler exposing POST /v1/traces, /v1/metrics, /v1/logs, /v1/profiles and /ingest/pprof.
 func (h *HTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/traces", h.handleTraces)
 	mux.HandleFunc("/v1/metrics", h.handleMetrics)
 	if h.onLogs != nil {
 		mux.HandleFunc("/v1/logs", h.handleLogs)
+	}
+	if h.onProfiles != nil {
+		mux.HandleFunc("/v1/profiles", h.handleProfiles)
+		mux.HandleFunc("/ingest/pprof", h.handleProfiles)
 	}
 	return auth.RequireToken(h.token, mux)
 }
@@ -245,9 +261,162 @@ func (h *HTTPServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeOTLPResponse(w, isJSON, &collectorlogspb.ExportLogsServiceResponse{})
 }
 
+func (h *HTTPServer) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	HandleProfileUpload(w, r, h.nodeID, h.memory, h.onProfiles)
+}
+
+// HandleProfileUpload decodes a pprof (raw or gzipped) or text/plain folded-stack POST request,
+// enforces body-size and memory limits, invokes onProfiles, and writes a JSON summary response.
+func HandleProfileUpload(
+	w http.ResponseWriter,
+	r *http.Request,
+	nodeID string,
+	memory *MemoryLimiter,
+	onProfiles ProfileConsumer,
+) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	reserved, err := memory.Reserve(min(max(r.ContentLength, 0), maxOTLPBodyBytes))
+	if err != nil {
+		writeMemoryFull(w, err)
+		return
+	}
+	defer reserved.Release()
+
+	body, err := readMaybeGzipAuto(w, r, reserved)
+	if err != nil {
+		if errors.Is(err, ErrMemoryFull) {
+			writeMemoryFull(w, err)
+			return
+		}
+		writeBodyError(w, err)
+		return
+	}
+
+	samples, err := decodeProfileBody(body, r, nodeID, reserved)
+	switch {
+	case errors.Is(err, ErrMemoryFull):
+		writeMemoryFull(w, err)
+		return
+	case errors.Is(err, model.ErrProfileTooLarge):
+		http.Error(w, fmt.Sprintf("decode profile: %v", err), http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		http.Error(w, fmt.Sprintf("decode profile: %v", err), http.StatusBadRequest)
+		return
+	}
+	if err := reserved.Resize(model.ApproxBytes(samples)); err != nil {
+		writeMemoryFull(w, err)
+		return
+	}
+	if len(samples) > 0 && onProfiles != nil {
+		onProfiles(r.Context(), samples)
+	}
+
+	writeProfileUploadJSON(w, samples)
+}
+
+// decodeProfileBody keeps reserved at what body and the rows made from it take, while they are made.
+func decodeProfileBody(body []byte, r *http.Request, nodeID string, reserved *Reservation) ([]model.ProfileSample, error) {
+	q := r.URL.Query()
+	opts := model.PprofDecodeOptions{
+		ServiceName: strings.TrimSpace(q.Get("service")),
+		ProfileType: strings.TrimSpace(q.Get("profile_type")),
+		Unit:        strings.TrimSpace(q.Get("unit")),
+		TraceID:     strings.TrimSpace(q.Get("trace_id")),
+		SpanID:      strings.TrimSpace(q.Get("span_id")),
+		NodeID:      nodeID,
+		Now:         time.Now(),
+		Reserve:     func(total int64) error { return reserved.Resize(int64(len(body)) + total) },
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/plain") {
+		return model.DecodeFoldedStacks(body, opts)
+	}
+	return model.DecodePprof(body, opts)
+}
+
+func writeProfileUploadJSON(w http.ResponseWriter, samples []model.ProfileSample) {
+	typeSet := make(map[string]struct{})
+	for _, s := range samples {
+		if s.ProfileType != "" {
+			typeSet[s.ProfileType] = struct{}{}
+		}
+	}
+	types := make([]string, 0, len(typeSet))
+	for pt := range typeSet {
+		types = append(types, pt)
+	}
+	sort.Strings(types)
+
+	resp := map[string]any{
+		"accepted_samples": len(samples),
+		"profile_types":    types,
+	}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// readMaybeGzipAuto reads a request body, auto-detecting gzip via Content-Encoding or magic bytes
+// (0x1f, 0x8b), while enforcing maxOTLPBodyBytes before and after decompression. It enlarges reserved
+// to what it has read.
+func readMaybeGzipAuto(w http.ResponseWriter, r *http.Request, reserved *Reservation) ([]byte, error) {
+	bodyRead := LimitBodyTime(w)
+	rawLimited := http.MaxBytesReader(w, r.Body, maxOTLPBodyBytes)
+	defer r.Body.Close()
+
+	br := bufio.NewReaderSize(rawLimited, 4096)
+	peek, _ := br.Peek(2)
+	isGzip := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") ||
+		(len(peek) == 2 && peek[0] == 0x1f && peek[1] == 0x8b)
+
+	var reader io.Reader = br
+	if isGzip {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		reader = http.MaxBytesReader(w, gz, maxOTLPBodyBytes)
+	}
+	body, err := io.ReadAll(&reservingReader{r: reader, reserved: reserved})
+	if err != nil {
+		return nil, err
+	}
+	bodyRead()
+	return body, nil
+}
+
+// reservingReader enlarges reserved when more than that has been read from r.
+type reservingReader struct {
+	r        io.Reader
+	reserved *Reservation
+	n        int64
+}
+
+func (r *reservingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n += int64(n)
+	if r.n > r.reserved.bytes {
+		if rerr := r.reserved.Resize(r.n); rerr != nil {
+			return n, rerr
+		}
+	}
+	return n, err
+}
+
 // readMaybeGzip returns the decompressed body, or an *http.MaxBytesError if it is over
 // maxOTLPBodyBytes before or after decompression.
 func readMaybeGzip(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	bodyRead := LimitBodyTime(w)
 	reader := http.MaxBytesReader(w, r.Body, maxOTLPBodyBytes)
 	defer r.Body.Close()
 
@@ -259,7 +428,24 @@ func readMaybeGzip(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 		defer gz.Close()
 		reader = http.MaxBytesReader(w, gz, maxOTLPBodyBytes)
 	}
-	return io.ReadAll(reader)
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	bodyRead()
+	return body, nil
+}
+
+// bodyReadTimeout bounds how long a sender may take for a request body, during which the memory
+// reserved for it is held. OTLP exporters give up after 10 seconds by default.
+var bodyReadTimeout = time.Minute
+
+// LimitBodyTime makes reading the request body fail after bodyReadTimeout. Call done once it has
+// been read completely, but not after an error: the server may still wait for the rest then.
+func LimitBodyTime(w http.ResponseWriter) (done func()) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)) // only fails for writers without a connection
+	return func() { _ = rc.SetReadDeadline(time.Time{}) }
 }
 
 func writeBodyError(w http.ResponseWriter, err error) {

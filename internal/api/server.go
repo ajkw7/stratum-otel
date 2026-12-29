@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -120,7 +121,8 @@ func (s *Server) LimitMemory(limiter *ingest.MemoryLimiter) {
 	s.memory = limiter
 }
 
-// SetWAL makes the server log the spans forwarded by peers. Call it before Start.
+// SetWAL makes the server log the spans forwarded by peers and the profiles it receives. Call it before
+// Start.
 func (s *Server) SetWAL(wal *ingest.WAL) {
 	s.wal = wal
 }
@@ -149,6 +151,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/metrics/query", s.handleMetricQuery)
 	mux.HandleFunc("/api/v1/logs", s.handleLogs)
 	mux.HandleFunc("/api/v1/export/logs.arrow", s.handleExportLogsArrow)
+	mux.HandleFunc("/api/v1/profiles/pprof", s.handleIngestPprof)
+	mux.HandleFunc("/api/v1/profiles/types", s.handleProfileTypes)
+	mux.HandleFunc("/api/v1/profiles/flamegraph", s.handleProfileFlamegraph)
+	mux.HandleFunc("/api/v1/export/profiles.arrow", s.handleExportProfilesArrow)
 	mux.HandleFunc("/api/v1/cluster/status", s.handleClusterStatus)
 	mux.HandleFunc("/api/v1/sampler/stats", s.handleSamplerStats)
 	mux.HandleFunc("/api/v1/sampler/policies", s.handleSamplerPolicies)
@@ -233,6 +239,7 @@ func (s *Server) handleForwardTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer reserved.Release()
+	bodyRead := ingest.LimitBodyTime(w)
 	var spans []model.Span
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, cluster.MaxForwardBytes)).Decode(&spans); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -243,6 +250,7 @@ func (s *Server) handleForwardTraces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("decode forwarded spans: %v", err))
 		return
 	}
+	bodyRead()
 	if err := reserved.Resize(model.ApproxBytes(spans)); err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -418,11 +426,12 @@ func (s *Server) handleStorageFlush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":              "flushed",
-		"flushed_trace_rows":  rows.Spans,
-		"flushed_metric_rows": rows.Metrics,
-		"flushed_log_rows":    rows.Logs,
-		"storage":             s.store.Stats(),
+		"status":               "flushed",
+		"flushed_trace_rows":   rows.Spans,
+		"flushed_metric_rows":  rows.Metrics,
+		"flushed_log_rows":     rows.Logs,
+		"flushed_profile_rows": rows.Profiles,
+		"storage":              s.store.Stats(),
 	})
 }
 
@@ -489,13 +498,17 @@ func (s *Server) handleDemoGenerate(w http.ResponseWriter, r *http.Request) {
 		req.Traces = 500
 	}
 
-	spansGen, metricsGen := demo.GenerateTraffic(
+	spansGen, metricsGen, profilesGen := demo.GenerateTraffic(
 		r.Context(),
 		func(spans []model.Span) {
 			s.router.Route(r.Context(), spans)
 		},
 		func(points []model.MetricPoint) {
 			s.store.AppendMetrics(points)
+		},
+		func(samples []model.ProfileSample) {
+			s.wal.LogProfiles(samples)
+			s.store.AppendProfiles(samples)
 		},
 		req.Traces,
 		s.nodeID,
@@ -506,9 +519,10 @@ func (s *Server) handleDemoGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"traces_requested":  req.Traces,
-		"spans_generated":   spansGen,
-		"metrics_generated": metricsGen,
+		"traces_requested":   req.Traces,
+		"spans_generated":    spansGen,
+		"metrics_generated":  metricsGen,
+		"profiles_generated": profilesGen,
 	})
 }
 
@@ -564,9 +578,16 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(v); err != nil {
+		log.Printf("api: encoding a response failed: %v", err)
+		status = http.StatusInternalServerError
+		body.Reset()
+		body.WriteString(`{"error":"the response could not be encoded"}` + "\n")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(body.Bytes())
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

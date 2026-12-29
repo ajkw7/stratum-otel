@@ -1,6 +1,7 @@
 package sampler
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -116,5 +117,36 @@ func TestBufferedBytesFollowUndecidedTraces(t *testing.T) {
 	eng.FlushAll()
 	if got := eng.BufferedBytes(); got != 0 {
 		t.Errorf("after all decisions: got %d", got)
+	}
+}
+
+func TestTheOldestTraceIsDecidedWhenFull(t *testing.T) {
+	const limit, extra = 50000, 5000
+	var kept []string
+	eng := NewEngine(config.SamplerConfig{DecisionWait: time.Hour, MaxBufferedTraces: limit, ProbabilisticRate: 1}, func(spans []model.Span) {
+		kept = append(kept, spans[0].TraceID)
+	})
+	ingest := func(from, to int) {
+		for i := from; i < to; i++ {
+			eng.Ingest([]model.Span{{TraceID: fmt.Sprintf("t%d", i), SpanID: "s"}})
+		}
+	}
+	ingest(0, limit)
+	start := time.Now()
+	ingest(limit, limit+extra)
+	if took := time.Since(start); took > 2*time.Second { // searching all traces for the oldest takes longer
+		t.Errorf("%d traces above the limit took %v", extra, took)
+	}
+	if len(kept) != extra {
+		t.Fatalf("%d traces were decided", len(kept))
+	}
+	for i, id := range kept {
+		if id != fmt.Sprintf("t%d", i) {
+			t.Fatalf("decision %d was about %s", i, id)
+		}
+	}
+	eng.EvaluateExpired(time.Now().Add(2 * time.Hour))
+	if len(eng.traces) != 0 || eng.traceOrder.Len() != 0 {
+		t.Errorf("%d traces and %d places are left", len(eng.traces), eng.traceOrder.Len())
 	}
 }

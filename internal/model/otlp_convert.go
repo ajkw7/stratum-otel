@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"time"
 
-	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
@@ -100,6 +100,9 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 				switch data := m.GetData().(type) {
 				case *metricspb.Metric_Gauge:
 					for _, dp := range data.Gauge.GetDataPoints() {
+						if noRecordedValue(dp) {
+							continue
+						}
 						out = append(out, MetricPoint{
 							TimestampUnixNano: int64(dp.GetTimeUnixNano()),
 							ServiceName:       serviceName,
@@ -115,6 +118,9 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 					}
 				case *metricspb.Metric_Sum:
 					for _, dp := range data.Sum.GetDataPoints() {
+						if noRecordedValue(dp) {
+							continue
+						}
 						out = append(out, MetricPoint{
 							TimestampUnixNano: int64(dp.GetTimeUnixNano()),
 							ServiceName:       serviceName,
@@ -130,6 +136,9 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 					}
 				case *metricspb.Metric_Histogram:
 					for _, dp := range data.Histogram.GetDataPoints() {
+						if noRecordedValue(dp) {
+							continue
+						}
 						cnt := dp.GetCount()
 						sum := dp.GetSum()
 						avg := 0.0
@@ -169,6 +178,9 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 					}
 				case *metricspb.Metric_ExponentialHistogram:
 					for _, dp := range data.ExponentialHistogram.GetDataPoints() {
+						if noRecordedValue(dp) {
+							continue
+						}
 						avg := 0.0
 						if dp.GetCount() > 0 {
 							avg = dp.GetSum() / float64(dp.GetCount())
@@ -197,6 +209,9 @@ func ConvertOTLPMetrics(req *collectormetricspb.ExportMetricsServiceRequest, nod
 					}
 				case *metricspb.Metric_Summary:
 					for _, dp := range data.Summary.GetDataPoints() {
+						if noRecordedValue(dp) {
+							continue
+						}
 						cnt := dp.GetCount()
 						sum := dp.GetSum()
 						avg := 0.0
@@ -256,6 +271,12 @@ func ConvertOTLPLogs(req *collectorlogspb.ExportLogsServiceRequest, nodeID strin
 		}
 	}
 	return out
+}
+
+// noRecordedValue reports whether dp only marks that its series has no value at that time, as
+// receivers send when a series ends.
+func noRecordedValue(dp interface{ GetFlags() uint32 }) bool {
+	return dp.GetFlags()&uint32(metricspb.DataPointFlags_DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK) != 0
 }
 
 func numberValue(dp *metricspb.NumberDataPoint) float64 {

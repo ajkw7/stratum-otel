@@ -21,6 +21,7 @@
         <button class="nav-tab active" data-tab="traces" type="button">Traces</button>
         <button class="nav-tab" data-tab="metrics" type="button">Metrics</button>
         <button class="nav-tab" data-tab="logs" type="button">Logs</button>
+        <button class="nav-tab" data-tab="profiles" type="button">Profiles</button>
         <button class="nav-tab" data-tab="services" type="button">Services</button>
         <button class="nav-tab" data-tab="cluster" type="button">Cluster &amp; Storage</button>
       </nav>
@@ -165,6 +166,81 @@
                 <tr><th>Time</th><th>Severity</th><th>Service</th><th>Body</th><th>Trace</th></tr>
               </thead>
               <tbody id="logsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- PROFILES TAB -->
+      <section id="tab-profiles" class="tab-panel">
+        <div class="card filter-card">
+          <form id="profileFilterForm" class="filter-grid">
+            <label>Profile Type
+              <select id="profileTypeSelect"></select>
+            </label>
+            <label>Service
+              <input type="text" id="profileService" placeholder="all services">
+            </label>
+            <label>Stack Filter
+              <input type="text" id="profileFilter" placeholder="substring in stack">
+            </label>
+            <label>Search Highlight <span id="profileMatchBadge" class="badge badge-policy hidden"></span>
+              <input type="text" id="profileHighlight" placeholder="highlight frames…">
+            </label>
+            <label>Trace ID
+              <input type="text" id="profileTraceID" placeholder="exact hex id">
+            </label>
+            <div class="filter-actions">
+              <button class="btn btn-primary" type="submit">Run</button>
+              <button class="btn btn-accent" type="button" id="btnUploadPprof">Upload .pprof</button>
+              <input type="file" id="pprofFileInput" class="hidden" accept=".pprof,.pb,.gz,.txt">
+              <a class="btn btn-ghost" id="btnExportProfilesArrow" href="/api/v1/export/profiles.arrow" download="profiles.arrow">Arrow IPC</a>
+            </div>
+          </form>
+        </div>
+
+        <div class="kpi-row">
+          <div class="kpi-card"><div class="kpi-label">Total Value</div><div class="kpi-val" id="kpiProfTotal">—</div></div>
+          <div class="kpi-card"><div class="kpi-label">Total Samples</div><div class="kpi-val" id="kpiProfSamples">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Max Stack Depth</div><div class="kpi-val" id="kpiProfDepth">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Hot Function (Self)</div><div class="kpi-val kpi-fn" id="kpiProfHot">—</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 id="flameTitle">Interactive Flamegraph</h3>
+              <div class="muted mono" id="flameBreadcrumb">all</div>
+            </div>
+            <div class="filter-actions">
+              <span class="muted" id="flameMeta">0 nodes</span>
+              <button class="btn btn-ghost btn-sm hidden" type="button" id="btnFlameResetZoom">Reset Zoom</button>
+            </div>
+          </div>
+          <div id="flameDetailBar" class="flame-detail-bar mono">Hover a frame to inspect total/self breakdown. Click any frame to zoom.</div>
+          <div id="flamegraphContainer" class="flamegraph-container">
+            <div class="empty-state">No profile samples yet. Click <b>Generate Demo</b> or <b>Upload .pprof</b>.</div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="card-header">
+            <h3>Top Functions (Self vs Total)</h3>
+            <span class="muted">Click any row to highlight in the flamegraph</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Function</th>
+                  <th>Self</th>
+                  <th>Self %</th>
+                  <th>Total</th>
+                  <th>Total %</th>
+                  <th>Samples</th>
+                </tr>
+              </thead>
+              <tbody id="topFunctionsBody"></tbody>
             </table>
           </div>
         </div>
@@ -323,6 +399,8 @@
           <div class="kpi-row">
             <div class="kpi-card"><div class="kpi-label">Trace Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreTraces">0 / 0</div></div>
             <div class="kpi-card"><div class="kpi-label">Metric Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreMetrics">0 / 0</div></div>
+            <div class="kpi-card"><div class="kpi-label">Log Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreLogs">0 / 0</div></div>
+            <div class="kpi-card"><div class="kpi-label">Profile Rows (Disk / Buf)</div><div class="kpi-val" id="kpiStoreProfiles">0 / 0</div></div>
             <div class="kpi-card"><div class="kpi-label">Parquet Disk Usage</div><div class="kpi-val" id="kpiStoreBytes">0 KB</div></div>
             <div class="kpi-card"><div class="kpi-label">Compression</div><div class="kpi-val" id="kpiStoreComp">snappy</div></div>
           </div>

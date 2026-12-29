@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -121,5 +122,44 @@ func TestMergedPercentileOfLargeBuckets(t *testing.T) {
 	got, want := mergePoints(pts, "p95"), aggregate(all, "p95")
 	if math.Abs(got-want) > 50 {
 		t.Fatalf("got %v want about %v", got, want)
+	}
+}
+
+func TestValuesThatJSONCannotHoldAreLeftOut(t *testing.T) {
+	values := []float64{math.NaN(), 1, math.Inf(1), 3, math.Inf(-1)}
+	for _, agg := range []string{"count", "sum", "min", "max", "avg", "p95"} {
+		plain := engineWith(t, "plain", []float64{1, 3, 1, 3})
+		want, err := plain.QueryMetrics(MetricQuery{Name: "latency", StepSeconds: 60, Aggregation: agg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerURL := servePeer(t, engineWith(t, "peer", values), false)
+		if got := federatedValue(t, engineWith(t, "self", values), peerURL, agg); got != want.Series[0].Points[0].Value {
+			t.Errorf("%s: got %v, want %v", agg, got, want.Series[0].Points[0].Value)
+		}
+	}
+
+	huge := []float64{math.MaxFloat64, math.MaxFloat64}
+	res, err := engineWith(t, "huge", huge).QueryMetrics(MetricQuery{Name: "latency", StepSeconds: 60, Aggregation: "sum"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := json.Marshal(res); err != nil {
+		t.Errorf("overflowing sum: %v", err)
+	}
+}
+
+func TestMetricNamesListTheServicesOfAllNodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"metrics":[{"name":"latency","services":["web","api"]},{"name":"other","services":["db"]}]}`))
+	}))
+	defer srv.Close()
+	mgr := cluster.NewManager("self", "", []config.PeerConfig{{ID: "peer", HTTPAddr: srv.URL}})
+	got, err := NewFederatedEngine(engineWith(t, "self", []float64{1}), mgr).ListMetricNames(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !slices.Equal(got[0].Services, []string{"api", "web"}) || !slices.Equal(got[1].Services, []string{"db"}) {
+		t.Fatalf("got %+v", got)
 	}
 }

@@ -11,14 +11,15 @@ import (
 	"github.com/stratum-otel/collector/internal/model"
 )
 
-// GenerateTraffic emits realistic multi-service distributed traces and RED/resource metrics.
+// GenerateTraffic emits realistic multi-service distributed traces, RED/resource metrics, and profile samples.
 func GenerateTraffic(
 	ctx context.Context,
 	traceSink func([]model.Span),
 	metricSink func([]model.MetricPoint),
+	profileSink func([]model.ProfileSample),
 	traceCount int,
 	nodeID string,
-) (int, int) {
+) (int, int, int) {
 	if traceCount <= 0 {
 		traceCount = 24
 	}
@@ -26,6 +27,7 @@ func GenerateTraffic(
 	now := time.Now()
 	totalSpans := 0
 	totalMetrics := 0
+	totalProfiles := 0
 
 	endpoints := []struct {
 		method string
@@ -40,6 +42,7 @@ func GenerateTraffic(
 	}
 
 	var metricBatch []model.MetricPoint
+	var profileBatch []model.ProfileSample
 
 	for i := 0; i < traceCount; i++ {
 		if ctx.Err() != nil {
@@ -331,14 +334,116 @@ func GenerateTraffic(
 				NodeID: nodeID,
 			},
 		)
+
+		profileBatch = append(profileBatch, buildDemoProfileSamples(rng, tStart.UnixNano(), ep.target, ep.op, traceID, svcSpanID, rootSpanID, nodeID, injectSlow)...)
 	}
 
 	if metricSink != nil && len(metricBatch) > 0 {
 		metricSink(metricBatch)
 		totalMetrics = len(metricBatch)
 	}
+	if profileSink != nil && len(profileBatch) > 0 {
+		profileSink(profileBatch)
+		totalProfiles = len(profileBatch)
+	}
 
-	return totalSpans, totalMetrics
+	return totalSpans, totalMetrics, totalProfiles
+}
+
+func buildDemoProfileSamples(
+	rng *mrand.Rand,
+	tsNs int64,
+	targetSvc, op, traceID, svcSpanID, rootSpanID, nodeID string,
+	slow bool,
+) []model.ProfileSample {
+	scale := int64(1)
+	if slow {
+		scale = 3
+	}
+	type stackTemplate struct {
+		service string
+		spanID  string
+		stack   string
+		cpuNs   int64
+		heapB   int64
+		samples int64
+	}
+	templates := []stackTemplate{
+		{
+			service: "api-gateway",
+			spanID:  rootSpanID,
+			stack:   "runtime.mcall;net/http.(*conn).serve;api-gateway/router.ServeHTTP;api-gateway/middleware.RateLimit;encoding/json.Marshal",
+			cpuNs:   (4_200_000 + int64(rng.Intn(3_500_000))) * scale,
+			heapB:   24_576 + int64(rng.Intn(32_768)),
+			samples: 3 + int64(rng.Intn(4)),
+		},
+		{
+			service: "auth-svc",
+			spanID:  rootSpanID,
+			stack:   "runtime.mcall;google.golang.org/grpc.(*Server).handleStream;auth-svc/jwt.VerifyJWT;crypto/rsa.VerifyPKCS1v15;math/big.(*Int).Exp",
+			cpuNs:   6_800_000 + int64(rng.Intn(4_000_000)),
+			heapB:   16_384 + int64(rng.Intn(16_384)),
+			samples: 4 + int64(rng.Intn(4)),
+		},
+		{
+			service: targetSvc,
+			spanID:  svcSpanID,
+			stack:   fmt.Sprintf("runtime.mcall;net/http.(*conn).serve;%s/handler.%s;%s/repo.QueryOrders;database/sql.(*DB).QueryContext;github.com/lib/pq.(*conn).readMessage", targetSvc, op, targetSvc),
+			cpuNs:   (11_500_000 + int64(rng.Intn(8_000_000))) * scale,
+			heapB:   131_072 + int64(rng.Intn(196_608)),
+			samples: 6 + int64(rng.Intn(6)),
+		},
+		{
+			service: targetSvc,
+			spanID:  svcSpanID,
+			stack:   fmt.Sprintf("runtime.mcall;net/http.(*conn).serve;%s/handler.%s;%s/codec.EncodeResponse;compress/gzip.(*Writer).Write;compress/flate.(*compressor).deflate", targetSvc, op, targetSvc),
+			cpuNs:   (7_400_000 + int64(rng.Intn(5_000_000))) * scale,
+			heapB:   262_144 + int64(rng.Intn(262_144)),
+			samples: 5 + int64(rng.Intn(5)),
+		},
+		{
+			service: targetSvc,
+			spanID:  svcSpanID,
+			stack:   fmt.Sprintf("runtime.mcall;net/http.(*conn).serve;%s/handler.%s;redis/client.Get;bufio.(*Reader).ReadSlice;syscall.Read", targetSvc, op),
+			cpuNs:   2_900_000 + int64(rng.Intn(2_500_000)),
+			heapB:   32_768 + int64(rng.Intn(49_152)),
+			samples: 2 + int64(rng.Intn(3)),
+		},
+	}
+
+	out := make([]model.ProfileSample, 0, len(templates)*2)
+	for _, tpl := range templates {
+		out = append(out,
+			model.ProfileSample{
+				TimestampUnixNano: tsNs,
+				DurationNs:        10_000_000_000,
+				ServiceName:       tpl.service,
+				ProfileType:       "cpu",
+				Unit:              "nanoseconds",
+				Stack:             tpl.stack,
+				Value:             tpl.cpuNs,
+				Count:             tpl.samples,
+				TraceID:           traceID,
+				SpanID:            tpl.spanID,
+				Labels:            map[string]string{"env": "prod", "op": op},
+				NodeID:            nodeID,
+			},
+			model.ProfileSample{
+				TimestampUnixNano: tsNs,
+				ServiceName:       tpl.service,
+				ProfileType:       "inuse_space",
+				Unit:              "bytes",
+				Stack:             tpl.stack,
+				Value:             tpl.heapB,
+				Count:             tpl.samples,
+				TraceID:           traceID,
+				SpanID:            tpl.spanID,
+				Labels:            map[string]string{"env": "prod", "op": op},
+				NodeID:            nodeID,
+			},
+		)
+	}
+	return out
 }
 
 func randHex(numBytes int) string {

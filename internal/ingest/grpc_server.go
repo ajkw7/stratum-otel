@@ -44,6 +44,7 @@ type GRPCServer struct {
 	tlsConfig      *tls.Config
 	memory         *MemoryLimiter
 	listener       net.Listener
+	stopTimeout    time.Duration
 	ingestedSpans  atomic.Uint64
 	ingestedPoints atomic.Uint64
 }
@@ -51,9 +52,10 @@ type GRPCServer struct {
 // NewGRPCServer creates an OTLP gRPC server.
 func NewGRPCServer(nodeID string, onTraces TraceConsumer, onMetrics MetricConsumer) *GRPCServer {
 	gs := &GRPCServer{
-		nodeID:    nodeID,
-		onTraces:  onTraces,
-		onMetrics: onMetrics,
+		nodeID:      nodeID,
+		onTraces:    onTraces,
+		onMetrics:   onMetrics,
+		stopTimeout: 5 * time.Second,
 	}
 	gs.server = gs.newServer()
 	return gs
@@ -81,6 +83,7 @@ func (g *GRPCServer) newServer() *grpc.Server {
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxOTLPBodyBytes),
 		grpc.UnaryInterceptor(auth.UnaryInterceptor(g.token)),
+		grpc.WaitForHandlers(true), // so that nothing is ingested after Stop
 	}
 	if g.tlsConfig != nil {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(g.tlsConfig)))
@@ -184,11 +187,14 @@ func (g *GRPCServer) Addr() string {
 	return g.listener.Addr().String()
 }
 
-// Stop gracefully stops the gRPC server.
+// Stop stops the gRPC server. Requests in progress get up to stopTimeout to finish.
 func (g *GRPCServer) Stop() {
-	if g.server != nil {
-		g.server.GracefulStop()
+	if g.server == nil {
+		return
 	}
+	force := time.AfterFunc(g.stopTimeout, g.server.Stop)
+	defer force.Stop()
+	g.server.GracefulStop()
 }
 
 // Counters returns total spans and metric points ingested over gRPC.

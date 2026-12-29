@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -121,9 +122,12 @@ func loadSegment[T row](s *Store, t table[T], path string) (*segment, error) {
 // buffer holds the newest rows of a table until they are written to a segment.
 type buffer[T row] struct {
 	table[T]
-	store   *Store
-	rows    []T // guarded by store.mu
-	dropped atomic.Uint64
+	store *Store
+	rows  []T // guarded by store.mu
+	// flushing holds the batches being written to a segment. Every row is in exactly one of rows,
+	// flushing and the catalog, and moves between them with store.mu held for writing.
+	flushing [][]T
+	dropped  atomic.Uint64
 }
 
 // append adds rows and triggers a flush if MaxBatchRows is reached.
@@ -137,8 +141,7 @@ func (b *buffer[T]) append(rows []T) {
 	s.mu.Lock()
 	b.rows = append(b.rows, rows...)
 	if len(b.rows) >= s.cfg.MaxBatchRows && !time.Now().Before(s.retryAt) {
-		toFlush = b.rows
-		b.rows = nil
+		toFlush = b.takeRows()
 	}
 	dropped := b.trimOldest()
 	s.mu.Unlock()
@@ -152,8 +155,7 @@ func (b *buffer[T]) append(rows []T) {
 // flush writes the buffered rows to a segment and returns their number.
 func (b *buffer[T]) flush() (int, error) {
 	b.store.mu.Lock()
-	rows := b.rows
-	b.rows = nil
+	rows := b.takeRows()
 	b.store.mu.Unlock()
 	if len(rows) == 0 {
 		return 0, nil
@@ -164,7 +166,23 @@ func (b *buffer[T]) flush() (int, error) {
 	return len(rows), nil
 }
 
-// write writes rows to a segment, or puts them back in front of the buffer if that fails.
+// takeRows moves the buffered rows to flushing and returns them for write. It must be called with
+// store.mu held.
+func (b *buffer[T]) takeRows() []T {
+	rows := b.rows
+	b.rows = nil
+	if len(rows) > 0 {
+		b.flushing = append(b.flushing, rows)
+	}
+	return rows
+}
+
+// endFlush removes a batch from flushing. It must be called with store.mu held.
+func (b *buffer[T]) endFlush(rows []T) {
+	b.flushing = slices.DeleteFunc(b.flushing, func(batch []T) bool { return &batch[0] == &rows[0] })
+}
+
+// write writes rows from takeRows to a segment, or puts them back in front of the buffer if that fails.
 func (b *buffer[T]) write(rows []T) error {
 	s := b.store
 	now := time.Now().Truncate(time.Millisecond) // what the file name keeps
@@ -175,13 +193,17 @@ func (b *buffer[T]) write(rows []T) error {
 		s.flushErrors.Add(1)
 		s.retryAt = time.Now().Add(flushRetryDelay)
 		log.Printf("storage: writing %d %s rows failed, will retry: %v", len(rows), b.rowName, err)
+		b.endFlush(rows)
 		b.rows = append(rows, b.rows...)
 		dropped := b.trimOldest()
 		s.mu.Unlock()
 		b.settle(dropped)
 		return err
 	}
+	s.mu.Lock()
+	b.endFlush(rows)
 	s.catalog.add(seg)
+	s.mu.Unlock()
 	s.bufferedBytes.Add(-model.ApproxBytes(rows))
 	b.settle(rows)
 	return nil
@@ -205,7 +227,10 @@ func (b *buffer[T]) trimOldest() []T {
 // query returns the matching rows of the segments and the buffer.
 func (b *buffer[T]) query(q segmentQuery, match func(T) bool) []T {
 	q.kind = b.kind
+	b.store.mu.RLock()
 	segs, release := b.store.catalog.acquire(q.matches)
+	inMemory := append(slices.Clone(b.flushing), b.rows)
+	b.store.mu.RUnlock()
 	defer release()
 	var out []T
 	for _, seg := range segs {
@@ -220,11 +245,11 @@ func (b *buffer[T]) query(q segmentQuery, match func(T) bool) []T {
 		}
 	}
 
-	b.store.mu.RLock()
-	defer b.store.mu.RUnlock()
-	for _, r := range b.rows {
-		if match(r) {
-			out = append(out, r)
+	for _, rows := range inMemory { // appending to the buffer does not change these
+		for _, r := range rows {
+			if match(r) {
+				out = append(out, r)
+			}
 		}
 	}
 	return out
@@ -236,10 +261,13 @@ func (b *buffer[T]) settle(rows []T) {
 	}
 }
 
+// len returns the number of rows that are not in a segment. It must be called with store.mu held.
 func (b *buffer[T]) len() int {
-	b.store.mu.RLock()
-	defer b.store.mu.RUnlock()
-	return len(b.rows)
+	n := len(b.rows)
+	for _, rows := range b.flushing {
+		n += len(rows)
+	}
+	return n
 }
 
 func logRows[T row](rows []T) []uint64 {

@@ -148,6 +148,11 @@ func ReadParquetLogs(path string, alloc memory.Allocator) ([]model.LogRecord, er
 	return readParquet(path, alloc, RecordToLogs)
 }
 
+// ReadParquetProfiles reads profile samples from a Parquet segment file.
+func ReadParquetProfiles(path string, alloc memory.Allocator) ([]model.ProfileSample, error) {
+	return readParquet(path, alloc, RecordToProfiles)
+}
+
 // readParquet decodes the rows of a Parquet file, releasing all Arrow allocations before return.
 func readParquet[T any](path string, alloc memory.Allocator, decode func(arrow.RecordBatch) []T) ([]T, error) {
 	pf, err := file.OpenParquetFile(path, false)

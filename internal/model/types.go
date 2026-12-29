@@ -111,6 +111,26 @@ type LogRecord struct {
 // LogRow returns r.WALRow.
 func (r LogRecord) LogRow() uint64 { return r.WALRow }
 
+// ProfileSample is the canonical representation of an aggregated profiling stack sample.
+type ProfileSample struct {
+	TimestampUnixNano int64             `json:"timestamp_unix_nano"`
+	DurationNs        int64             `json:"duration_ns,omitempty"`
+	ServiceName       string            `json:"service_name"`
+	ProfileType       string            `json:"profile_type"` // e.g. "cpu", "samples", "inuse_space", "alloc_objects", "goroutine"
+	Unit              string            `json:"unit"`         // e.g. "nanoseconds", "count", "bytes"
+	Stack             string            `json:"stack"`        // root-to-leaf ';'-separated function names
+	Value             int64             `json:"value"`
+	Count             int64             `json:"count"`
+	TraceID           string            `json:"trace_id,omitempty"`
+	SpanID            string            `json:"span_id,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	NodeID            string            `json:"node_id,omitempty"`
+	WALRow            uint64            `json:"-"`
+}
+
+// LogRow returns p.WALRow.
+func (p ProfileSample) LogRow() uint64 { return p.WALRow }
+
 // TraceSummary aggregates key metadata for a trace in search results.
 type TraceSummary struct {
 	TraceID           string   `json:"trace_id"`

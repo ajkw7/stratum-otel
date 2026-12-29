@@ -188,3 +188,24 @@ func TestConvertOTLPLogs(t *testing.T) {
 		t.Errorf("times without a source time: %d, %d", logs[1].TimestampUnixNano, logs[2].TimestampUnixNano)
 	}
 }
+
+func TestPointsWithoutARecordedValueAreSkipped(t *testing.T) {
+	flags := uint32(metricspb.DataPointFlags_DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK)
+	req := &collectormetricspb.ExportMetricsServiceRequest{ResourceMetrics: []*metricspb.ResourceMetrics{{
+		ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: []*metricspb.Metric{
+			{Name: "gauge", Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{DataPoints: []*metricspb.NumberDataPoint{
+				{Value: &metricspb.NumberDataPoint_AsDouble{AsDouble: 5}}, {Flags: flags},
+			}}}},
+			{Name: "sum", Data: &metricspb.Metric_Sum{Sum: &metricspb.Sum{DataPoints: []*metricspb.NumberDataPoint{{Flags: flags}}}}},
+			{Name: "histogram", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{DataPoints: []*metricspb.HistogramDataPoint{{Flags: flags}}}}},
+			{Name: "exponential", Data: &metricspb.Metric_ExponentialHistogram{ExponentialHistogram: &metricspb.ExponentialHistogram{
+				DataPoints: []*metricspb.ExponentialHistogramDataPoint{{Flags: flags}},
+			}}},
+			{Name: "summary", Data: &metricspb.Metric_Summary{Summary: &metricspb.Summary{DataPoints: []*metricspb.SummaryDataPoint{{Flags: flags}}}}},
+		}}},
+	}}}
+	pts := ConvertOTLPMetrics(req, "n")
+	if len(pts) != 1 || pts[0].Value != 5 {
+		t.Fatalf("got %+v", pts)
+	}
+}

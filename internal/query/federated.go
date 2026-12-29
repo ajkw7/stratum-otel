@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -193,9 +194,13 @@ func (f *FederatedEngine) ListMetricNames(ctx context.Context, localOnly bool) (
 			if err := f.getJSON(ctx, p.HTTPAddr+"/api/v1/metrics/names?local_only=true", &resp); err == nil {
 				mu.Lock()
 				for _, m := range resp.Metrics {
-					if _, ok := merged[m.Name]; !ok {
-						merged[m.Name] = m
+					if known, ok := merged[m.Name]; ok {
+						services := slices.Concat(known.Services, m.Services)
+						slices.Sort(services)
+						known.Services = slices.Compact(services)
+						m = known
 					}
+					merged[m.Name] = m
 				}
 				mu.Unlock()
 			}
@@ -277,10 +282,9 @@ func (f *FederatedEngine) QueryMetrics(ctx context.Context, q MetricQuery, rawQu
 		sort.Slice(tsList, func(i, j int) bool { return tsList[i] < tsList[j] })
 		pts := make([]TimeSeriesPoint, 0, len(tsList))
 		for _, ts := range tsList {
-			pts = append(pts, TimeSeriesPoint{
-				TimestampNs: ts,
-				Value:       mergePoints(seriesMap[l][ts], res.Aggregation),
-			})
+			if v := mergePoints(seriesMap[l][ts], res.Aggregation); isFinite(v) {
+				pts = append(pts, TimeSeriesPoint{TimestampNs: ts, Value: v})
+			}
 		}
 		mergedSeries = append(mergedSeries, MetricSeries{Label: l, Points: pts})
 	}

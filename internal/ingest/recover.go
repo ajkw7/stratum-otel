@@ -46,7 +46,7 @@ func Recover(wal *WAL, store *storage.Store, eng *sampler.Engine, maxBuffered in
 		if eng.BufferedBytes() > maxBuffered {
 			eng.FlushAll()
 		}
-	}, metrics: store.AppendMetrics, logs: store.AppendLogs})
+	}, metrics: store.AppendMetrics, logs: store.AppendLogs, profiles: store.AppendProfiles})
 	if err != nil {
 		return err
 	}

@@ -40,9 +40,10 @@ const (
 	walRetryDelay = 5 * time.Second
 	walTick       = time.Second
 
-	walSpans   byte = 1
-	walMetrics byte = 2
-	walLogs    byte = 3
+	walSpans    byte = 1
+	walMetrics  byte = 2
+	walLogs     byte = 3
+	walProfiles byte = 4
 )
 
 var walChecksum = crc32.MakeTable(crc32.Castagnoli)
@@ -140,9 +141,10 @@ func OpenWAL(dir string, opts WALOptions) (*WAL, error) {
 
 // walSink receives the rows read from the log.
 type walSink struct {
-	spans   func([]model.Span)
-	metrics func([]model.MetricPoint)
-	logs    func([]model.LogRecord)
+	spans    func([]model.Span)
+	metrics  func([]model.MetricPoint)
+	logs     func([]model.LogRecord)
+	profiles func([]model.ProfileSample)
 }
 
 // read passes the rows of the files that were there when the log was opened, except those that
@@ -185,6 +187,8 @@ func (w *WAL) read(file *walFile, skip func(uint64) bool, sink walSink) error {
 			err = decodeWALRows(rec, skip, func(p *model.MetricPoint, row uint64) { p.WALRow = row }, sink.metrics)
 		case walLogs:
 			err = decodeWALRows(rec, skip, func(r *model.LogRecord, row uint64) { r.WALRow = row }, sink.logs)
+		case walProfiles:
+			err = decodeWALRows(rec, skip, func(p *model.ProfileSample, row uint64) { p.WALRow = row }, sink.profiles)
 		default:
 			err = fmt.Errorf("unknown kind %d", rec.kind)
 		}
@@ -275,7 +279,13 @@ func decodeWALRows[T any](rec walRecord, skip func(uint64) bool, number func(*T,
 // scan is a Replay that leaves the log as it is.
 func (w *WAL) scan(skip func(uint64) bool, spans func([]model.Span)) error {
 	for _, file := range w.files {
-		if err := w.read(file, skip, walSink{spans, func([]model.MetricPoint) {}, func([]model.LogRecord) {}}); err != nil {
+		sink := walSink{
+			spans:    spans,
+			metrics:  func([]model.MetricPoint) {},
+			logs:     func([]model.LogRecord) {},
+			profiles: func([]model.ProfileSample) {},
+		}
+		if err := w.read(file, skip, sink); err != nil {
 			return fmt.Errorf("read write-ahead log %s: %w", file.path, err)
 		}
 	}
@@ -296,9 +306,10 @@ func (w *WAL) Replay(written func(uint64) bool, lastWritten uint64, sink walSink
 			w.stats.RowsReplayed += uint64(rows)
 		}
 		err := w.read(file, written, walSink{
-			func(rows []model.Span) { expect(len(rows)); sink.spans(rows) },
-			func(rows []model.MetricPoint) { expect(len(rows)); sink.metrics(rows) },
-			func(rows []model.LogRecord) { expect(len(rows)); sink.logs(rows) },
+			spans:    func(rows []model.Span) { expect(len(rows)); sink.spans(rows) },
+			metrics:  func(rows []model.MetricPoint) { expect(len(rows)); sink.metrics(rows) },
+			logs:     func(rows []model.LogRecord) { expect(len(rows)); sink.logs(rows) },
+			profiles: func(rows []model.ProfileSample) { expect(len(rows)); sink.profiles(rows) },
 		})
 		if err != nil {
 			return fmt.Errorf("read write-ahead log %s: %w", file.path, err)
@@ -390,6 +401,19 @@ func (w *WAL) LogRecords(records []model.LogRecord) {
 	for i := range records {
 		if first != 0 {
 			records[i].WALRow = first + uint64(i)
+		}
+	}
+}
+
+// LogProfiles is LogSpans for profile samples.
+func (w *WAL) LogProfiles(samples []model.ProfileSample) {
+	if w == nil || w.opts.ReplayOnly || len(samples) == 0 {
+		return
+	}
+	first := appendWALRows(w, walProfiles, samples)
+	for i := range samples {
+		if first != 0 {
+			samples[i].WALRow = first + uint64(i)
 		}
 	}
 }

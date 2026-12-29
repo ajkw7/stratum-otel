@@ -10,7 +10,18 @@
     selectedSpanId: null,
     autoRefreshTimer: null,
     serviceColorMap: new Map(),
+    flameData: null,
+    flameZoomId: 0,
   };
+
+  const FLAME_PALETTE = [
+    '#fb923c', '#f59e0b', '#f97316', '#ef4444',
+    '#f472b6', '#ec4899', '#38bdf8', '#22d3ee',
+    '#34d399', '#4ade80', '#a78bfa', '#fbbf24',
+  ];
+
+  // Stands for the frames left out of the middle of a deep stack.
+  const TRUNCATED_FRAME = '[truncated]';
 
   function svcColor(name) {
     if (!state.serviceColorMap.has(name)) {
@@ -40,6 +51,28 @@
     if (b >= 1048576) return `${(b / 1048576).toFixed(2)} MB`;
     if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
     return `${b} B`;
+  }
+
+  function fmtProfileValue(val, unit) {
+    const v = Number(val || 0);
+    const u = String(unit || '').toLowerCase();
+    if (u === 'nanoseconds' || u === 'ns') return fmtMs(v);
+    if (u === 'bytes' || u === 'b') return fmtBytes(v);
+    if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+    if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+    return `${v}`;
+  }
+
+  function flameColor(name) {
+    const s = String(name || '');
+    if (s === TRUNCATED_FRAME) return '#64748b';
+    const cut = s.indexOf('/') >= 0 ? s.slice(0, s.lastIndexOf('/') + 1) : (s.indexOf('.') >= 0 ? s.slice(0, s.indexOf('.')) : s);
+    let h = 2166136261;
+    for (let i = 0; i < cut.length; i++) {
+      h ^= cut.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return FLAME_PALETTE[Math.abs(h) % FLAME_PALETTE.length];
   }
 
   function fmtTime(ns) {
@@ -306,7 +339,10 @@
     insp.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
         <div><strong>${esc(sp.service_name)}</strong> — <span class="mono">${esc(sp.name)}</span></div>
-        <div class="badge-row">${errPill}<span class="badge">${esc(sp.kind || 'INTERNAL')}</span><span class="badge">${fmtMs(sp.duration_ns)}</span><span class="badge mono">${esc(sp.span_id)}</span></div>
+        <div class="badge-row">
+          ${errPill}<span class="badge">${esc(sp.kind || 'INTERNAL')}</span><span class="badge">${fmtMs(sp.duration_ns)}</span><span class="badge mono">${esc(sp.span_id)}</span>
+          ${sp.trace_id ? `<button class="btn btn-sm btn-accent" type="button" id="btnViewTraceProfiles">View Profiles</button>` : ''}
+        </div>
       </div>
       <div class="inspector-grid">
         ${renderKvTable('Span Attributes', sp.span_attrs)}
@@ -315,6 +351,16 @@
       ${eventsHtml}
       ${linksHtml}
     `;
+
+    const viewProfBtn = document.getElementById('btnViewTraceProfiles');
+    if (viewProfBtn && sp.trace_id) {
+      viewProfBtn.addEventListener('click', () => {
+        document.getElementById('profileTraceID').value = sp.trace_id;
+        document.getElementById('profileService').value = '';
+        state.flameZoomId = 0;
+        switchTab('profiles');
+      });
+    }
   }
 
   async function loadLogs() {
@@ -341,6 +387,260 @@
         </tr>`;
       }).join('')
       : '<tr><td colspan="5" class="empty-state">No log records in the selected time range.</td></tr>';
+  }
+
+  async function loadProfileTypes() {
+    const sel = document.getElementById('profileTypeSelect');
+    const prev = sel.value;
+    const res = await apiGet('/api/v1/profiles/types');
+    const types = res.profile_types || [];
+    if (!types.length) {
+      sel.innerHTML = '<option value="">(no profiles yet)</option>';
+      return;
+    }
+    // A type may come in several units, which cannot be added up, so an option names both. The first
+    // one is what the server takes by default.
+    const values = types.map((t) => JSON.stringify([t.profile_type, t.unit]));
+    sel.innerHTML = types
+      .map((t, i) => `<option value="${esc(values[i])}">${esc(t.profile_type)}${t.unit ? ` (${esc(t.unit)})` : ''}</option>`)
+      .join('');
+    if (values.includes(prev)) {
+      sel.value = prev;
+    }
+  }
+
+  async function loadProfiles() {
+    await loadProfileTypes();
+    const params = new URLSearchParams(timeRangeBounds());
+    const [pt, unit] = JSON.parse(document.getElementById('profileTypeSelect').value || '[]');
+    const svc = document.getElementById('profileService').value.trim();
+    const flt = document.getElementById('profileFilter').value.trim();
+    const traceId = document.getElementById('profileTraceID').value.trim();
+    if (pt) params.set('profile_type', pt);
+    if (unit) params.set('unit', unit);
+    if (svc) params.set('service', svc);
+    if (flt) params.set('q', flt);
+    if (traceId) params.set('trace_id', traceId);
+
+    const exportLink = document.getElementById('btnExportProfilesArrow');
+    if (exportLink) {
+      const qs = params.toString();
+      exportLink.href = qs ? `/api/v1/export/profiles.arrow?${qs}` : '/api/v1/export/profiles.arrow';
+    }
+
+    const res = await apiGet(`/api/v1/profiles/flamegraph?${params.toString()}`);
+    state.flameData = res;
+    if (!res.nodes || state.flameZoomId >= res.nodes.length) {
+      state.flameZoomId = 0;
+    }
+    renderProfileKPIs(res);
+    renderFlamegraph();
+    renderTopFunctions(res);
+  }
+
+  function renderProfileKPIs(res) {
+    const unit = res.unit || '';
+    document.getElementById('kpiProfTotal').textContent = res.total_value ? fmtProfileValue(res.total_value, unit) : '—';
+    document.getElementById('kpiProfSamples').textContent = String(res.sample_count || 0);
+    document.getElementById('kpiProfDepth').textContent = String(res.max_depth || 0);
+    const hot = (res.top_functions || [])[0];
+    const hotEl = document.getElementById('kpiProfHot');
+    hotEl.textContent = hot ? hot.name : '—';
+    hotEl.title = hot ? `${hot.name} (${fmtProfileValue(hot.self, unit)})` : '';
+  }
+
+  function buildParentMap(nodes) {
+    const parents = new Int32Array(nodes.length).fill(-1);
+    for (let i = 0; i < nodes.length; i++) {
+      const kids = nodes[i].children || [];
+      for (let j = 0; j < kids.length; j++) {
+        const cid = kids[j];
+        if (cid > 0 && cid < nodes.length) parents[cid] = i;
+      }
+    }
+    return parents;
+  }
+
+  function computeAncestors(parents, zoomId) {
+    const chain = [];
+    let cur = zoomId;
+    for (let guard = 0; cur >= 0 && guard <= 256; guard++) {
+      chain.push(cur);
+      if (cur === 0) break;
+      cur = parents[cur];
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  function computeFlameLayout(nodes, zoomId, needle) {
+    const parents = buildParentMap(nodes);
+    const chain = computeAncestors(parents, zoomId);
+    const zoomNode = nodes[zoomId] || nodes[0];
+    const baseTotal = Math.max(1, zoomNode.total || 0);
+    const bars = [];
+    const maxLevels = chain.length;
+
+    for (let i = 0; i < chain.length - 1; i++) {
+      const n = nodes[chain[i]];
+      bars.push({ node: n, left: 0, width: 100, row: i, ancestor: true, matched: false });
+    }
+
+    let matchedTotal = 0;
+    const stack = [{ id: zoomId, left: 0, width: 100, row: maxLevels - 1, ancMatched: false }];
+    let maxRow = maxLevels - 1;
+    const maxSteps = Math.max(nodes.length * 2, 16);
+
+    for (let step = 0; stack.length > 0 && step < maxSteps; step++) {
+      const item = stack.pop();
+      const n = nodes[item.id];
+      if (!n) continue;
+      if (item.row > maxRow) maxRow = item.row;
+
+      const isMatch = !!needle && n.name.toLowerCase().includes(needle);
+      if (isMatch && !item.ancMatched) matchedTotal += n.total || 0;
+      bars.push({ node: n, left: item.left, width: item.width, row: item.row, ancestor: false, matched: isMatch });
+
+      const kids = n.children || [];
+      let cursor = item.left;
+      const nextItems = [];
+      for (let j = 0; j < kids.length; j++) {
+        const cid = kids[j];
+        const child = nodes[cid];
+        if (!child || !child.total) continue;
+        const w = (child.total / baseTotal) * 100;
+        if (w >= 0.08) {
+          nextItems.push({ id: cid, left: cursor, width: w, row: item.row + 1, ancMatched: item.ancMatched || isMatch });
+        }
+        cursor += w;
+      }
+      for (let j = nextItems.length - 1; j >= 0; j--) {
+        stack.push(nextItems[j]);
+      }
+    }
+    return { bars, maxRow, chain, matchedPct: needle ? Math.min(100, (matchedTotal / baseTotal) * 100) : 0 };
+  }
+
+  function renderFlamegraph() {
+    const res = state.flameData;
+    const container = document.getElementById('flamegraphContainer');
+    const detailBar = document.getElementById('flameDetailBar');
+    const badge = document.getElementById('profileMatchBadge');
+    const resetBtn = document.getElementById('btnFlameResetZoom');
+    const crumbEl = document.getElementById('flameBreadcrumb');
+
+    if (!res || !res.nodes || res.nodes.length <= 1 || !res.total_value) {
+      container.innerHTML = '<div class="empty-state">No profile samples match the current filter. Click <b>Generate Demo</b> or <b>Upload .pprof</b>.</div>';
+      document.getElementById('flameMeta').textContent = '0 frames';
+      crumbEl.textContent = 'all';
+      resetBtn.classList.add('hidden');
+      badge.classList.add('hidden');
+      return;
+    }
+
+    const needle = document.getElementById('profileHighlight').value.trim().toLowerCase();
+    const zoomId = state.flameZoomId < res.nodes.length ? state.flameZoomId : 0;
+    const { bars, maxRow, chain, matchedPct } = computeFlameLayout(res.nodes, zoomId, needle);
+    const unit = res.unit || '';
+    const rootTotal = Math.max(1, res.total_value);
+
+    document.getElementById('flameTitle').textContent =
+      `Flamegraph — ${res.profile_type || 'profile'}${unit ? ` (${unit})` : ''}`;
+    document.getElementById('flameMeta').textContent =
+      `${res.nodes.length - 1} frames · ${(res.nodes_queried || []).length || 1} node(s)`;
+    crumbEl.textContent = chain.map((id) => res.nodes[id]?.name || '').join(' › ');
+    resetBtn.classList.toggle('hidden', zoomId === 0);
+
+    if (needle) {
+      badge.textContent = `${matchedPct.toFixed(1)}% matched`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+
+    const rowHeight = 25;
+    const totalH = (maxRow + 1) * rowHeight + 4;
+    const html = bars.map((b) => {
+      const n = b.node;
+      const cls = ['flame-bar'];
+      if (b.ancestor) cls.push('ancestor');
+      if (needle) cls.push(b.matched ? 'matched' : 'dimmed');
+      const bg = n.id === 0 ? '#64748b' : flameColor(n.name);
+      const label = b.width >= 3.2 ? esc(n.name) : '';
+      return `<div class="${cls.join(' ')}" data-node-id="${n.id}" style="left:${b.left.toFixed(3)}%;width:${Math.max(0.15, b.width).toFixed(3)}%;top:${b.row * rowHeight}px;background:${bg}">${label}</div>`;
+    }).join('');
+
+    container.innerHTML = `<div class="flame-canvas" style="height:${totalH}px">${html}</div>`;
+
+    container.querySelectorAll('.flame-bar').forEach((el) => {
+      const nid = Number(el.dataset.nodeId);
+      const node = res.nodes[nid];
+      if (!node) return;
+      el.addEventListener('mouseenter', () => {
+        const totPct = ((node.total / rootTotal) * 100).toFixed(2);
+        const selfPct = ((node.self / rootTotal) * 100).toFixed(2);
+        const name = node.name === TRUNCATED_FRAME ? `${node.name} (frames left out of deep stacks)` : node.name;
+        detailBar.textContent = `${name} · total ${fmtProfileValue(node.total, unit)} (${totPct}%) · self ${fmtProfileValue(node.self, unit)} (${selfPct}%) · ${node.count} samples`;
+      });
+      el.addEventListener('click', () => {
+        state.flameZoomId = nid;
+        renderFlamegraph();
+      });
+    });
+  }
+
+  function renderTopFunctions(res) {
+    const tbody = document.getElementById('topFunctionsBody');
+    const fns = (res && res.top_functions) || [];
+    const unit = (res && res.unit) || '';
+    const total = Math.max(1, (res && res.total_value) || 1);
+    if (!fns.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No functions recorded.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = fns.map((f) => `
+      <tr data-fn-name="${esc(f.name)}">
+        <td class="mono">${esc(f.name)}</td>
+        <td class="mono">${fmtProfileValue(f.self, unit)}</td>
+        <td class="mono">${((f.self / total) * 100).toFixed(2)}%</td>
+        <td class="mono">${fmtProfileValue(f.total, unit)}</td>
+        <td class="mono">${((f.total / total) * 100).toFixed(2)}%</td>
+        <td class="mono">${f.count}</td>
+      </tr>`).join('');
+
+    tbody.querySelectorAll('tr[data-fn-name]').forEach((row) => {
+      row.addEventListener('click', () => {
+        document.getElementById('profileHighlight').value = row.dataset.fnName;
+        renderFlamegraph();
+      });
+    });
+  }
+
+  async function uploadPprofFile(file) {
+    if (!file) return;
+    const svc = document.getElementById('profileService').value.trim();
+    const traceId = document.getElementById('profileTraceID').value.trim();
+    const params = new URLSearchParams();
+    if (svc) params.set('service', svc);
+    if (traceId) params.set('trace_id', traceId);
+    const headers = {};
+    if (file.name.toLowerCase().endsWith('.txt')) {
+      headers['Content-Type'] = 'text/plain';
+    }
+    const qs = params.toString();
+    const resp = await fetch(`/api/v1/profiles/pprof${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      headers,
+      body: await file.arrayBuffer(),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(txt || `HTTP ${resp.status}`);
+    }
+    const res = await resp.json();
+    showToast(`Ingested ${res.accepted_samples || 0} samples (${(res.profile_types || []).join(', ') || 'pprof'})`);
+    state.flameZoomId = 0;
+    await loadProfiles();
   }
 
   async function loadMetricNames() {
@@ -588,6 +888,8 @@
     document.getElementById('storageStatsMeta').textContent = `${segs.length} segments on disk`;
     document.getElementById('kpiStoreTraces').textContent = `${storage.trace_rows_disk || 0} / ${storage.trace_rows_buffered || 0}`;
     document.getElementById('kpiStoreMetrics').textContent = `${storage.metric_rows_disk || 0} / ${storage.metric_rows_buffered || 0}`;
+    document.getElementById('kpiStoreLogs').textContent = `${storage.log_rows_disk || 0} / ${storage.log_rows_buffered || 0}`;
+    document.getElementById('kpiStoreProfiles').textContent = `${storage.profile_rows_disk || 0} / ${storage.profile_rows_buffered || 0}`;
     document.getElementById('kpiStoreBytes').textContent = fmtBytes(storage.total_disk_bytes || 0);
     document.getElementById('kpiStoreComp').textContent = storage.compression || 'snappy';
 
@@ -595,9 +897,10 @@
     if (!segs.length) {
       segBody.innerHTML = '<tr><td colspan="6" class="empty-state">No Parquet segments flushed yet. Click <b>Flush Parquet</b> in the header.</td></tr>';
     } else {
+      const kindBadge = { traces: 'badge-policy', metrics: 'badge-warn', logs: 'badge-log', profiles: 'badge-profile' };
       segBody.innerHTML = segs.map((s) => `
         <tr>
-          <td><span class="badge ${s.kind === 'traces' ? 'badge-policy' : 'badge-warn'}">${esc(s.kind)}</span></td>
+          <td><span class="badge ${kindBadge[s.kind] || 'badge-warn'}">${esc(s.kind)}</span></td>
           <td class="mono">${esc(s.rel_path)}</td>
           <td class="mono">${s.row_count}</td>
           <td class="mono">${fmtBytes(s.size_bytes)}</td>
@@ -613,6 +916,7 @@
       if (state.activeTab === 'traces') await loadTraces();
       else if (state.activeTab === 'metrics') await loadMetricQuery();
       else if (state.activeTab === 'logs') await loadLogs();
+      else if (state.activeTab === 'profiles') await loadProfiles();
       else if (state.activeTab === 'services') await loadServices();
       else if (state.activeTab === 'cluster') await loadClusterAndStorage();
     } catch (err) {
@@ -649,6 +953,33 @@
       loadLogs().catch((err) => showToast(err.message, true));
     });
 
+    document.getElementById('profileFilterForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.flameZoomId = 0;
+      loadProfiles().catch((err) => showToast(err.message, true));
+    });
+    document.getElementById('profileTypeSelect').addEventListener('change', () => {
+      state.flameZoomId = 0;
+      loadProfiles().catch((err) => showToast(err.message, true));
+    });
+    document.getElementById('profileHighlight').addEventListener('input', () => {
+      renderFlamegraph();
+    });
+    document.getElementById('btnFlameResetZoom').addEventListener('click', () => {
+      state.flameZoomId = 0;
+      renderFlamegraph();
+    });
+    document.getElementById('btnUploadPprof').addEventListener('click', () => {
+      document.getElementById('pprofFileInput').click();
+    });
+    document.getElementById('pprofFileInput').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (file) {
+        uploadPprofFile(file).catch((err) => showToast(err.message, true));
+      }
+    });
+
     document.getElementById('policyForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
@@ -669,7 +1000,7 @@
     document.getElementById('btnDemo').addEventListener('click', async () => {
       try {
         const res = await apiPost('/api/v1/demo/generate', { traces: 24, flush_now: true });
-        showToast(`Generated ${res.spans_generated} spans & ${res.metrics_generated} metrics`);
+        showToast(`Generated ${res.spans_generated} spans, ${res.metrics_generated} metrics & ${res.profiles_generated || 0} profiles`);
         setTimeout(refreshActiveTab, 120);
       } catch (err) {
         showToast(err.message, true);
@@ -679,7 +1010,7 @@
     document.getElementById('btnFlush').addEventListener('click', async () => {
       try {
         const res = await apiPost('/api/v1/storage/flush', {});
-        showToast(`Flushed ${res.flushed_trace_rows || 0} trace rows & ${res.flushed_metric_rows || 0} metric rows to Parquet`);
+        showToast(`Flushed ${res.flushed_trace_rows || 0} traces, ${res.flushed_metric_rows || 0} metrics, ${res.flushed_log_rows || 0} logs & ${res.flushed_profile_rows || 0} profiles`);
         refreshActiveTab();
       } catch (err) {
         showToast(err.message, true);

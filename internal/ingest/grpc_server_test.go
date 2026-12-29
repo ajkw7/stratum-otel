@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	collectormetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -181,4 +182,34 @@ func TestOTLPListenersRequireTheToken(t *testing.T) {
 			t.Errorf("http %q: got %d", header, rec.Code)
 		}
 	}
+}
+
+func TestStopDoesNotWaitForeverForARequest(t *testing.T) {
+	srv := NewGRPCServer("n", nil, nil)
+	srv.stopTimeout = 100 * time.Millisecond
+	if err := srv.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient(srv.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// The request starts, but its message never comes.
+	stream, err := conn.NewStream(context.Background(), &grpc.StreamDesc{ClientStreams: true}, collectortracepb.TraceService_Export_FullMethodName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	stopped := make(chan struct{})
+	go func() {
+		srv.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting for the request")
+	}
+	_ = stream.CloseSend()
 }

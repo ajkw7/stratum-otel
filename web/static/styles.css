@@ -241,3 +241,78 @@ select:focus, input:focus { border-color: var(--accent); }
   color: var(--text); font-size: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.45);
 }
 .toast.error { border-color: var(--err); color: #fecaca; }
+
+.badge-profile { color: #f472b6; border-color: rgba(244, 114, 182, 0.45); background: rgba(244, 114, 182, 0.12); }
+.badge-log { color: #a78bfa; border-color: rgba(167, 139, 250, 0.45); background: rgba(167, 139, 250, 0.12); }
+
+.kpi-fn {
+  font-size: 14px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flame-detail-bar {
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flamegraph-container {
+  position: relative;
+  width: 100%;
+  min-height: 180px;
+  max-height: 540px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.flame-canvas {
+  position: relative;
+  width: 100%;
+}
+
+.flame-bar {
+  position: absolute;
+  height: 22px;
+  line-height: 20px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(7, 16, 24, 0.65);
+  color: #0b101a;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+  transition: filter 0.08s ease;
+}
+.flame-bar:hover {
+  filter: brightness(1.16);
+  z-index: 4;
+  outline: 1px solid #f8fafc;
+}
+.flame-bar.ancestor {
+  opacity: 0.48;
+}
+.flame-bar.dimmed {
+  opacity: 0.25;
+}
+.flame-bar.matched {
+  outline: 2px solid #facc15;
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.55);
+  z-index: 3;
+}

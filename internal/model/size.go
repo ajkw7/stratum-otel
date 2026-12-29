@@ -39,6 +39,13 @@ func (r LogRecord) ApproxBytes() int64 {
 	return int64(n)
 }
 
+// ApproxBytes estimates the memory p holds.
+func (p ProfileSample) ApproxBytes() int64 {
+	n := int(unsafe.Sizeof(p)) + len(p.ServiceName) + len(p.ProfileType) + len(p.Unit) +
+		len(p.Stack) + len(p.TraceID) + len(p.SpanID) + len(p.NodeID) + attrBytes(p.Labels)
+	return int64(n)
+}
+
 // ApproxBytes sums the estimates of rows.
 func ApproxBytes[T interface{ ApproxBytes() int64 }](rows []T) int64 {
 	var n int64

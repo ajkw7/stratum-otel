@@ -40,6 +40,7 @@ type traceBuffer struct {
 	spans       []model.Span
 	firstSeen   time.Time
 	lastUpdated time.Time
+	order       *list.Element // its place in Engine.traceOrder
 }
 
 // maxDecisions bounds how many past decisions are remembered. Beyond it the least recently used
@@ -60,6 +61,8 @@ type Engine struct {
 	onKeep   OnKeepFunc
 	onDrop   OnKeepFunc // may be nil
 	traces   map[string]*traceBuffer
+	// traceOrder holds the *traceBuffer of all traces, oldest first.
+	traceOrder *list.List
 
 	decisions     map[string]*list.Element // of decision, by trace ID
 	decisionOrder *list.List               // most recently used first
@@ -98,6 +101,7 @@ func NewEngine(cfg config.SamplerConfig, onKeep OnKeepFunc) *Engine {
 		cfg:        cfg,
 		onKeep:     onKeep,
 		traces:     make(map[string]*traceBuffer),
+		traceOrder: list.New(),
 		policyHits: make(map[string]uint64),
 		stopCh:     make(chan struct{}),
 
@@ -176,6 +180,7 @@ func (e *Engine) Ingest(spans []model.Span) {
 				firstSeen:   now,
 				lastUpdated: now,
 			}
+			buf.order = e.traceOrder.PushBack(buf)
 			e.traces[sp.TraceID] = buf
 			e.tracesReceived++
 		}
@@ -185,15 +190,7 @@ func (e *Engine) Ingest(spans []model.Span) {
 	}
 
 	for len(e.traces) > e.cfg.MaxBufferedTraces {
-		var oldest *traceBuffer
-		for _, buf := range e.traces {
-			if oldest == nil || buf.firstSeen.Before(oldest.firstSeen) {
-				oldest = buf
-			}
-		}
-		if oldest == nil {
-			break
-		}
+		oldest := e.traceOrder.Front().Value.(*traceBuffer)
 		kept, dropped = e.decideLocked(oldest, kept, dropped)
 	}
 	e.mu.Unlock()
@@ -309,6 +306,7 @@ func (e *Engine) decideLocked(buf *traceBuffer, kept, dropped [][]model.Span) (k
 	keep, policyName := e.policies.Evaluate(buf.spans)
 
 	delete(e.traces, buf.traceID)
+	e.traceOrder.Remove(buf.order)
 	e.bufferedBytes.Add(-model.ApproxBytes(buf.spans))
 	e.rememberLocked(decision{buf.traceID, keep, policyName})
 

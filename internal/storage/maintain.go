@@ -48,6 +48,8 @@ func (s *Store) Maintain(now time.Time) {
 		}
 		for !s.stopping() && compactOnce(s, logTable, now) {
 		}
+		for !s.stopping() && compactOnce(s, profileTable, now) {
+		}
 	}
 	s.catalog.sweep()
 }

@@ -3,9 +3,12 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	collectormetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -130,4 +133,40 @@ func TestFullMemoryIsARetryableErrorAndLosesNothing(t *testing.T) {
 			t.Errorf("%s: %d bytes were not released", tc.name, limiter.inFlight)
 		}
 	}
+}
+
+func TestStalledUploadsGiveTheirMemoryBack(t *testing.T) {
+	defer func(d time.Duration) { bodyReadTimeout = d }(bodyReadTimeout)
+	bodyReadTimeout = 300 * time.Millisecond
+
+	limiter := NewMemoryLimiter(100, func() int64 { return 0 })
+	srv := NewHTTPServer("n", nil, nil)
+	srv.LimitMemory(limiter)
+	if err := srv.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "POST /v1/traces HTTP/1.1\r\nHost: x\r\nContent-Length: 90\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := func() int64 {
+		limiter.mu.Lock()
+		defer limiter.mu.Unlock()
+		return limiter.inFlight
+	}
+	waitFor := func(want int64) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); inFlight() != want; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d bytes in flight, want %d", inFlight(), want)
+			}
+		}
+	}
+	waitFor(90)
+	waitFor(0)
 }
